@@ -7,6 +7,7 @@ use std::time::Duration;
 use anyhow::{anyhow, bail, Context, Result};
 use netease_qq_music_api::models::{LoginStatus, LoginToken, Platform as ApiPlatform, SongQuality};
 use netease_qq_music_api::MusicClient;
+use tokio::sync::Mutex;
 use tokio::time::sleep;
 use tracing::{info, warn};
 
@@ -21,6 +22,13 @@ pub struct ApiClient {
     paths: AppPaths,
     quality: Quality,
     bilibili: BilibiliClient,
+    /// 网易云 / QQ 凭证自动续期的互斥锁，避免并发请求同时刷新。
+    refresh_locks: RefreshLocks,
+}
+
+struct RefreshLocks {
+    netease: Mutex<()>,
+    qq: Mutex<()>,
 }
 
 impl ApiClient {
@@ -30,6 +38,10 @@ impl ApiClient {
             bilibili: BilibiliClient::new(paths.bilibili_token.clone()),
             paths,
             quality,
+            refresh_locks: RefreshLocks {
+                netease: Mutex::new(()),
+                qq: Mutex::new(()),
+            },
         }
     }
 
@@ -105,6 +117,82 @@ impl ApiClient {
             Platform::Bilibili => self.bilibili.has_session(),
             _ => matches!(self.load_token(platform), Ok(Some(_))),
         }
+    }
+
+    /// 加载网易云/QQ token；临近过期（含已过期）时先尝试自动续期，成功则写回本地凭证。
+    ///
+    /// - 续期成功：返回新 token，调用方无感知。
+    /// - 续期失败：保留并返回原 token（不删除凭证）；仍在本地有效期内的请求照常进行，
+    ///   已过期的请求会失败，由状态面板提示重新扫码。
+    /// - 无过期时间信息的 token 不做续期，原样返回。
+    async fn load_token_refreshed(&self, platform: Platform) -> Result<Option<LoginToken>> {
+        let token = match self.load_token(platform)? {
+            Some(t) => t,
+            None => return Ok(None),
+        };
+        if !Self::token_near_expiry(&token) {
+            return Ok(Some(token));
+        }
+        let lock = match platform {
+            Platform::Netease => &self.refresh_locks.netease,
+            Platform::Qq => &self.refresh_locks.qq,
+            // load_token 对 Bilibili/Local 返回 None，走不到这里
+            _ => return Ok(Some(token)),
+        };
+        let _guard = lock.lock().await;
+        // 双重检查：等锁期间可能已被其他任务续期并写回
+        let current = match self.load_token(platform)? {
+            Some(t) => t,
+            None => return Ok(None),
+        };
+        if !Self::token_near_expiry(&current) {
+            return Ok(Some(current));
+        }
+        let api_plat = Self::to_api_platform(platform)?;
+        info!(%platform, "登录凭证临近过期，尝试自动续期");
+        let refreshed = match &current {
+            LoginToken::Netease(t) => {
+                self.inner
+                    .login()
+                    .platform(api_plat)
+                    .refresh()
+                    .token(t)
+                    .send()
+                    .await
+            }
+            LoginToken::Tencent(t) => {
+                self.inner
+                    .login()
+                    .platform(api_plat)
+                    .refresh()
+                    .token(t)
+                    .send()
+                    .await
+            }
+        };
+        match refreshed {
+            Ok(new_token) => {
+                if let Err(e) = self.save_token(platform, &new_token) {
+                    warn!(%platform, error = %format!("{e:#}"), "续期成功但写回凭证失败");
+                } else {
+                    info!(%platform, "登录凭证已自动续期");
+                }
+                Ok(Some(new_token))
+            }
+            Err(e) => {
+                warn!(%platform, error = %e, "自动续期失败，沿用原凭证");
+                Ok(Some(current))
+            }
+        }
+    }
+
+    /// token 无过期信息时视为不需要续期；有过期时间时，剩余不足阈值（含已过期）即需要。
+    fn token_near_expiry(token: &LoginToken) -> bool {
+        let expires_at = match token {
+            LoginToken::Netease(t) => t.expires_at(),
+            LoginToken::Tencent(t) => t.expires_at(),
+        };
+        expires_at.is_some_and(|exp| now_unix_secs() + REFRESH_AHEAD_SECS >= exp)
     }
 
     pub fn save_token(&self, platform: Platform, token: &LoginToken) -> Result<()> {
@@ -245,7 +333,7 @@ impl ApiClient {
             return Ok(lib.search(keyword, limit as usize));
         }
         let api_plat = Self::to_api_platform(platform)?;
-        let token = self.load_token(platform)?;
+        let token = self.load_token_refreshed(platform).await?;
         let mut req = self
             .inner
             .search()
@@ -280,7 +368,7 @@ impl ApiClient {
             bail!("本地平台不支持在线歌曲详情");
         }
         let api_plat = Self::to_api_platform(platform)?;
-        let token = self.load_token(platform)?;
+        let token = self.load_token_refreshed(platform).await?;
         let mut req = self.inner.detail().song().id(id).platform(api_plat);
         if let Some(ref t) = token {
             req = match t {
@@ -377,7 +465,7 @@ impl ApiClient {
                 .to_string());
         }
         let api_plat = Self::to_api_platform(platform)?;
-        let token = self.load_token(platform)?;
+        let token = self.load_token_refreshed(platform).await?;
 
         // Prefer preferred quality; fall back down the ladder on failure.
         let ladder = quality_ladder(quality);
@@ -424,7 +512,7 @@ impl ApiClient {
             bail!("本地文件暂不支持在线歌词");
         }
         let api_plat = Self::to_api_platform(platform)?;
-        let token = self.load_token(platform)?;
+        let token = self.load_token_refreshed(platform).await?;
         let mut req = self.inner.playback().lyric().id(id).platform(api_plat);
         if let Some(ref t) = token {
             req = match t {
@@ -618,6 +706,9 @@ fn quality_ladder(preferred: Quality) -> Vec<Quality> {
     }
 }
 
+/// 距过期不足该阈值（含已过期）时，加载 token 会先尝试自动续期。
+const REFRESH_AHEAD_SECS: i64 = 3 * 24 * 3600;
+
 fn now_unix_secs() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -648,6 +739,34 @@ mod tests {
         let hook2 = api.make_refresh_hook(Platform::Netease, "other".into());
         assert!(track.refresh.is_some());
         let _ = hook2;
+    }
+
+    #[test]
+    fn token_near_expiry_respects_threshold() {
+        let fresh = LoginToken::Tencent(netease_qq_music_api::models::TencentLoginToken::new(
+            123,
+            "key",
+            "rt",
+            "rk",
+            Some(now_unix_secs() + 30 * 24 * 3600),
+            1,
+        ));
+        assert!(!ApiClient::token_near_expiry(&fresh));
+
+        let soon = LoginToken::Tencent(netease_qq_music_api::models::TencentLoginToken::new(
+            123,
+            "key",
+            "rt",
+            "rk",
+            Some(now_unix_secs() + 3600),
+            1,
+        ));
+        assert!(ApiClient::token_near_expiry(&soon));
+
+        let no_expiry = LoginToken::Tencent(netease_qq_music_api::models::TencentLoginToken::new(
+            123, "key", "rt", "rk", None, 1,
+        ));
+        assert!(!ApiClient::token_near_expiry(&no_expiry));
     }
 
     #[test]
