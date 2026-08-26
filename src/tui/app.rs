@@ -17,7 +17,9 @@ use super::ui;
 use crate::api::ApiClient;
 use crate::config::ProxyDecision;
 use crate::lyrics::lyrics_state_from_lrc;
-use crate::models::{LoginState, LyricsState, Platform, PlatformLoginInfo, PlayMode, Playlist, Quality, Song};
+use crate::models::{
+    LoginState, LyricsState, Platform, PlatformLoginInfo, PlayMode, Playlist, Quality, Song,
+};
 use crate::player::{MpvPlayer, PlaybackSnapshot};
 use crate::playlist::{PlayQueue, PlaylistStore};
 use crate::relay::AudioRelay;
@@ -304,8 +306,7 @@ async fn run_loop(
                 if app.login_task.is_none() {
                     app.status_message = "正在检查登录状态…".into();
                     let api = Arc::clone(&deps.api);
-                    app.login_task =
-                        Some(tokio::spawn(async move { api.login_statuses().await }));
+                    app.login_task = Some(tokio::spawn(async move { api.login_statuses().await }));
                 }
             }
             AppEvent::ToggleView => {

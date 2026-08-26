@@ -1202,7 +1202,10 @@ mod tests {
         assert!(text.contains("已失效"), "缺已失效: {text}");
         assert!(text.contains("测试UP"), "缺账号名: {text}");
         assert!(text.contains("2100-01-01 到期"), "缺未来到期时间: {text}");
-        assert!(text.contains("已于 2020-09-13 过期"), "缺已过期时间: {text}");
+        assert!(
+            text.contains("已于 2020-09-13 过期"),
+            "缺已过期时间: {text}"
+        );
     }
 
     /// 拉取中、还没拿到任何结果时要有明确的加载提示。

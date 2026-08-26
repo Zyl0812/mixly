@@ -267,7 +267,9 @@ impl ApiClient {
         let expired = info.expires_at.is_some_and(|exp| now_unix_secs() >= exp);
         if expired {
             info.state = LoginState::Expired;
-            info.note = Some(format!("凭证已过期，执行 mixly login --platform {platform} 重新登录"));
+            info.note = Some(format!(
+                "凭证已过期，执行 mixly login --platform {platform} 重新登录"
+            ));
             return info;
         }
         info.state = LoginState::LoggedIn;
@@ -278,7 +280,10 @@ impl ApiClient {
     fn qq_uin(&self) -> Option<String> {
         let data = std::fs::read_to_string(&self.paths.qq_token).ok()?;
         let v: serde_json::Value = serde_json::from_str(&data).ok()?;
-        v.get("Tencent")?.get("music_id")?.as_u64().map(|u| u.to_string())
+        v.get("Tencent")?
+            .get("music_id")?
+            .as_u64()
+            .map(|u| u.to_string())
     }
 
     /// Bilibili：本地会话 + 导航接口实时校验。
