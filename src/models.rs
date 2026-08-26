@@ -53,6 +53,40 @@ impl std::fmt::Display for Platform {
     }
 }
 
+/// 单平台登录状态（TUI「登录信息」浮层用）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoginState {
+    /// 本地凭证存在且未过期（B站还会经过平台接口实时校验）
+    LoggedIn,
+    /// 本机没有该平台的登录凭证
+    NotLoggedIn,
+    /// 凭证存在，但已过期或被平台判定失效
+    Expired,
+}
+
+impl LoginState {
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            Self::LoggedIn => "已登录",
+            Self::NotLoggedIn => "未登录",
+            Self::Expired => "已失效",
+        }
+    }
+}
+
+/// 单平台登录信息快照。只含展示字段，绝不含 token / Cookie 本体。
+#[derive(Debug, Clone)]
+pub struct PlatformLoginInfo {
+    pub platform: Platform,
+    pub state: LoginState,
+    /// 账号标识：B站为昵称，QQ 为 uin；网易云暂无可读账号字段
+    pub account: Option<String>,
+    /// 凭证过期时间（Unix 秒）；B站为登录时刻 +30 天的本地估算值
+    pub expires_at: Option<i64>,
+    /// 补充说明：实时校验失败原因、重新登录指引等
+    pub note: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Song {
     pub platform: Platform,

@@ -33,6 +33,8 @@ pub enum AppEvent {
     ToggleLogoStyle,
     /// Q：播放队列面板
     ToggleQueue,
+    /// L：登录状态浮层（检查三平台凭证与有效性）
+    ToggleLogin,
     /// ?：快捷键浮层
     ToggleHelp,
     Char(char),
@@ -102,6 +104,7 @@ fn map_key_normal(key: KeyEvent) -> AppEvent {
         KeyCode::Char('v') => AppEvent::ToggleView,
         KeyCode::Char('b') => AppEvent::ToggleLogoStyle,
         KeyCode::Char('Q') => AppEvent::ToggleQueue,
+        KeyCode::Char('L') => AppEvent::ToggleLogin,
         KeyCode::Char('?') => AppEvent::ToggleHelp,
         KeyCode::Tab => AppEvent::NextPlaylist,
         KeyCode::BackTab => AppEvent::PrevPlaylist,
@@ -123,6 +126,7 @@ mod tests {
     fn new_keys_are_mapped() {
         assert_eq!(map_key_normal(key('v')), AppEvent::ToggleView);
         assert_eq!(map_key_normal(key('Q')), AppEvent::ToggleQueue);
+        assert_eq!(map_key_normal(key('L')), AppEvent::ToggleLogin);
         assert_eq!(map_key_normal(key('?')), AppEvent::ToggleHelp);
         assert_eq!(map_key_normal(key('q')), AppEvent::Quit);
     }

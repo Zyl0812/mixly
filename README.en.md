@@ -173,6 +173,7 @@ mixly tui
 | `+` / `-` | Volume |
 | `h` / `l` | Seek ±5s |
 | `m` | Cycle play mode |
+| `L` | Login status (account / token expiry, live check for Bilibili) |
 | `q` | Quit |
 
 ## Agent skill

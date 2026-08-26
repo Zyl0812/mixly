@@ -17,7 +17,7 @@ use super::ui;
 use crate::api::ApiClient;
 use crate::config::ProxyDecision;
 use crate::lyrics::lyrics_state_from_lrc;
-use crate::models::{LyricsState, Platform, PlayMode, Playlist, Quality, Song};
+use crate::models::{LoginState, LyricsState, Platform, PlatformLoginInfo, PlayMode, Playlist, Quality, Song};
 use crate::player::{MpvPlayer, PlaybackSnapshot};
 use crate::playlist::{PlayQueue, PlaylistStore};
 use crate::relay::AudioRelay;
@@ -73,6 +73,12 @@ pub struct App {
     pub logo_ascii: bool,
     /// Q 切换：播放队列浮层（方案 C 把常驻队列列换成了按需浮层）
     pub show_queue: bool,
+    /// L 切换：登录状态浮层（打开时后台汇总三平台凭证，不阻塞界面）
+    pub show_login: bool,
+    /// 最近一次按 L 拉到的登录信息；空表示还没拉到过
+    pub login_infos: Vec<PlatformLoginInfo>,
+    /// 进行中的登录状态拉取任务（B站实时校验走网络，不能卡在事件循环里）
+    pub login_task: Option<tokio::task::JoinHandle<Vec<PlatformLoginInfo>>>,
     /// ? 切换：快捷键浮层
     pub show_help: bool,
     /// 顶栏展示用
@@ -120,6 +126,9 @@ pub async fn run_tui(deps: TuiDeps) -> Result<()> {
         view: ViewMode::List,
         logo_ascii: false,
         show_queue: false,
+        show_login: false,
+        login_infos: Vec::new(),
+        login_task: None,
         show_help: false,
         quality: deps.quality,
         login_netease: deps.api.is_logged_in(Platform::Netease),
@@ -146,6 +155,29 @@ async fn run_loop(
 ) -> Result<()> {
     let mut eof_latched = false;
     loop {
+        // 登录状态拉取在后台跑（B站实时校验是网络请求），完成后同步顶栏圆点。
+        if let Some(task) = app.login_task.take() {
+            if task.is_finished() {
+                if let Ok(infos) = task.await {
+                    for info in &infos {
+                        let ok = info.state == LoginState::LoggedIn;
+                        match info.platform {
+                            Platform::Netease => app.login_netease = ok,
+                            Platform::Qq => app.login_qq = ok,
+                            Platform::Bilibili => app.login_bilibili = ok,
+                            Platform::Local => {}
+                        }
+                    }
+                    app.login_infos = infos;
+                    if app.show_login {
+                        app.status_message = "登录状态已更新".into();
+                    }
+                }
+            } else {
+                app.login_task = Some(task);
+            }
+        }
+
         // Snapshot under lock, but NEVER call load_current while holding the player mutex
         // (load_current re-locks the same non-reentrant tokio Mutex → deadlock on EOF).
         let mut should_load_next = false;
@@ -235,6 +267,16 @@ async fn run_loop(
             continue;
         }
 
+        // 登录浮层打开时吞掉导航键，只留关闭与退出。
+        if app.show_login {
+            match ev {
+                AppEvent::Quit => break,
+                AppEvent::Escape | AppEvent::ToggleLogin => app.show_login = false,
+                _ => {}
+            }
+            continue;
+        }
+
         match ev {
             AppEvent::Quit => break,
             // Esc 先退出搜索结果视图，没有搜索结果时才退出程序
@@ -255,6 +297,16 @@ async fn run_loop(
                 } else {
                     "队列浮层：关".into()
                 };
+            }
+            AppEvent::ToggleLogin => {
+                app.show_login = true;
+                // 正在拉就不重复起任务；完成后 loop 顶部回收结果
+                if app.login_task.is_none() {
+                    app.status_message = "正在检查登录状态…".into();
+                    let api = Arc::clone(&deps.api);
+                    app.login_task =
+                        Some(tokio::spawn(async move { api.login_statuses().await }));
+                }
             }
             AppEvent::ToggleView => {
                 app.view = app.view.toggled();

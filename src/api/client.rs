@@ -11,10 +11,10 @@ use tokio::time::sleep;
 use tracing::{info, warn};
 
 use crate::config::AppPaths;
-use crate::models::{Platform, Quality, Song};
+use crate::models::{LoginState, Platform, PlatformLoginInfo, Quality, Song};
 use crate::relay::{RefreshHook, TrackSource};
 
-use super::bilibili::{self, BilibiliClient, ResolvedVideo};
+use super::bilibili::{self, BilibiliClient, ResolvedVideo, SessionStatus};
 
 pub struct ApiClient {
     inner: MusicClient,
@@ -134,6 +134,106 @@ impl ApiClient {
             }
             Platform::Local => bail!("本地平台无需登录"),
         }
+    }
+
+    /// 汇总三个在线平台的登录状态，供 TUI「登录信息」浮层展示。
+    ///
+    /// 只读校验：不刷新、不修改任何凭证；返回值不含 token / Cookie 本体。
+    /// B站会调导航接口实时校验，网络失败时降级为本地判断并在 note 注明。
+    pub async fn login_statuses(&self) -> Vec<PlatformLoginInfo> {
+        vec![
+            self.token_platform_login_info(Platform::Netease),
+            self.token_platform_login_info(Platform::Qq),
+            self.bilibili_login_info().await,
+        ]
+    }
+
+    /// 网易云 / QQ：本地凭证文件 + 过期时间判断（上游 crate 没有只读校验接口）。
+    fn token_platform_login_info(&self, platform: Platform) -> PlatformLoginInfo {
+        let mut info = PlatformLoginInfo {
+            platform,
+            state: LoginState::NotLoggedIn,
+            account: None,
+            expires_at: None,
+            note: None,
+        };
+        let token = match self.load_token(platform) {
+            Ok(Some(t)) => t,
+            Ok(None) => {
+                info.note = Some(format!("退出 TUI 后执行 mixly login --platform {platform}"));
+                return info;
+            }
+            Err(e) => {
+                // 凭证文件损坏按未登录处理，但把原因摆出来
+                info.note = Some(format!("凭证文件读取失败: {e:#}"));
+                return info;
+            }
+        };
+        match &token {
+            LoginToken::Netease(t) => info.expires_at = t.expires_at(),
+            LoginToken::Tencent(t) => {
+                info.expires_at = t.expires_at();
+                info.account = self.qq_uin();
+            }
+        }
+        let expired = info.expires_at.is_some_and(|exp| now_unix_secs() >= exp);
+        if expired {
+            info.state = LoginState::Expired;
+            info.note = Some(format!("凭证已过期，执行 mixly login --platform {platform} 重新登录"));
+            return info;
+        }
+        info.state = LoginState::LoggedIn;
+        info
+    }
+
+    /// QQ 的 uin（music_id）是上游 crate 的私有字段；这里只读本机凭证 JSON 用于展示。
+    fn qq_uin(&self) -> Option<String> {
+        let data = std::fs::read_to_string(&self.paths.qq_token).ok()?;
+        let v: serde_json::Value = serde_json::from_str(&data).ok()?;
+        v.get("Tencent")?.get("music_id")?.as_u64().map(|u| u.to_string())
+    }
+
+    /// Bilibili：本地会话 + 导航接口实时校验。
+    async fn bilibili_login_info(&self) -> PlatformLoginInfo {
+        let mut info = PlatformLoginInfo {
+            platform: Platform::Bilibili,
+            state: LoginState::NotLoggedIn,
+            account: None,
+            expires_at: None,
+            note: None,
+        };
+        let session = match self.bilibili.load_session() {
+            Ok(Some(s)) => s,
+            Ok(None) => {
+                info.note = Some("退出 TUI 后执行 mixly login --platform bilibili".into());
+                return info;
+            }
+            Err(e) => {
+                info.note = Some(format!("凭证文件读取失败: {e:#}"));
+                return info;
+            }
+        };
+        // expires_at_ms 是登录时刻 +30 天的本地估算，平台不认这个时间，只作参考
+        info.expires_at = Some((session.expires_at_ms / 1000) as i64);
+        match self.bilibili.check_session().await {
+            Ok(SessionStatus::LoggedIn { uname }) => {
+                info.state = LoginState::LoggedIn;
+                info.account = Some(uname);
+            }
+            Ok(SessionStatus::NotLoggedIn) => {
+                info.state = LoginState::Expired;
+                info.note = Some("平台校验未通过（登录已失效），请重新扫码登录".into());
+            }
+            Err(e) => {
+                // 网络问题 ≠ 未登录：按本地估算给状态，并注明实时校验没跑通
+                info.state = match info.expires_at {
+                    Some(exp) if now_unix_secs() >= exp => LoginState::Expired,
+                    _ => LoginState::LoggedIn,
+                };
+                info.note = Some(format!("实时校验失败（{e:#}），状态按本地凭证显示"));
+            }
+        }
+        info
     }
 
     pub async fn search(&self, platform: Platform, keyword: &str, limit: u64) -> Result<Vec<Song>> {
@@ -516,6 +616,13 @@ fn quality_ladder(preferred: Quality) -> Vec<Quality> {
         Quality::Higher => vec![Quality::Higher, Quality::Exhigh, Quality::Standard],
         Quality::Standard => vec![Quality::Standard, Quality::Higher, Quality::Exhigh],
     }
+}
+
+fn now_unix_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
 }
 #[cfg(test)]
 mod tests {

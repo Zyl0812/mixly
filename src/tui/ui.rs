@@ -27,7 +27,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use super::app::{App, FocusPane, InputMode, ViewMode};
 use super::logo;
 use super::theme as t;
-use crate::models::Song;
+use crate::models::{LoginState, Song};
 
 /// 平台标签列宽：最宽的「网易云」是 6 格，加左右各一格留白 = 8，再留 1 格列间距。
 const TAG_W: usize = 9;
@@ -81,6 +81,9 @@ pub fn draw(f: &mut Frame, app: &App) {
     }
     if app.show_help {
         draw_help(f, area);
+    }
+    if app.show_login {
+        draw_login_overlay(f, area, app);
     }
 }
 
@@ -774,11 +777,16 @@ fn volume_spans(volume: Option<f64>) -> Vec<Span<'static>> {
     spans
 }
 
-// ── 帮助浮层（? 打开 / ? 或 Esc 关闭）────────────────────────────────────
+// ── 登录状态浮层（L 打开 / L 或 Esc 关闭）────────────────────────────────
 
-fn draw_help(f: &mut Frame, area: Rect) {
-    let w = 64.min(area.width.saturating_sub(4));
-    let h = 16.min(area.height.saturating_sub(2));
+/// 三平台登录状态汇总：圆点 + 状态 + 账号，详情行放凭证有效期与备注。
+/// 只展示 PlatformLoginInfo 里的字段，token / Cookie 本体永远不经过这里。
+fn draw_login_overlay(f: &mut Frame, area: Rect, app: &App) {
+    let w = 60.min(area.width.saturating_sub(4));
+    let h = 14.min(area.height.saturating_sub(2));
+    if w < 24 || h < 8 {
+        return;
+    }
     let rect = Rect {
         x: area.x + (area.width - w) / 2,
         y: area.y + (area.height - h) / 2,
@@ -787,7 +795,120 @@ fn draw_help(f: &mut Frame, area: Rect) {
     };
     f.render_widget(Clear, rect);
 
-    let rows: [(&str, &str, &str, &str); 8] = [
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(t::line())
+        .title(Span::styled(" 登录状态 ", t::bold_accent()))
+        .title_bottom(Span::styled(" L 或 Esc 关闭 ", t::faint()))
+        .style(Style::default().bg(t::RAISED));
+    let inner = block.inner(rect);
+    f.render_widget(block, rect);
+
+    let mut lines: Vec<Line> = vec![Line::raw("")];
+    if app.login_infos.is_empty() {
+        let msg = if app.login_task.is_some() {
+            "正在检查登录状态…"
+        } else {
+            "（还没有登录信息，按 L 重新检查）"
+        };
+        lines.push(Line::from(Span::styled(format!("  {msg}"), t::dim())));
+    }
+    let text_w = inner.width.saturating_sub(2) as usize;
+    for info in &app.login_infos {
+        let (dot, state_style) = match info.state {
+            LoginState::LoggedIn => ("●", Style::default().fg(t::SAGE)),
+            LoginState::Expired => ("●", Style::default().fg(t::ACCENT_DEEP)),
+            LoginState::NotLoggedIn => ("○", t::faint()),
+        };
+        let mut head = vec![
+            Span::raw("  "),
+            Span::styled(dot, state_style),
+            Span::raw(" "),
+            Span::styled(
+                cell(info.platform.label_zh(), 6),
+                Style::default().fg(t::TEXT).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(info.state.label_zh(), state_style),
+        ];
+        if let Some(account) = &info.account {
+            head.push(Span::styled(format!("  账号 {account}"), t::dim()));
+        }
+        lines.push(Line::from(head));
+
+        // 详情行：过期时间 + 备注（读取失败原因 / 校验未通过 / 重新登录指引）
+        let mut detail = String::new();
+        if let Some(exp) = info.expires_at {
+            detail.push_str(&fmt_expiry(exp));
+        }
+        if let Some(note) = &info.note {
+            if !detail.is_empty() {
+                detail.push_str("  ·  ");
+            }
+            detail.push_str(note);
+        }
+        if !detail.is_empty() {
+            lines.push(Line::from(vec![
+                Span::raw("     "),
+                Span::styled(trunc(&detail, text_w.saturating_sub(5)), t::faint()),
+            ]));
+        }
+    }
+
+    if !app.login_infos.is_empty() {
+        lines.push(Line::raw(""));
+        lines.push(Line::from(Span::styled(
+            "  重新登录：退出 TUI 后执行 mixly login --platform <平台>",
+            t::faint(),
+        )));
+    }
+    f.render_widget(Paragraph::new(lines), inner);
+}
+
+/// 凭证过期时间展示：未来 →「YYYY-MM-DD 到期」，过去 →「已于 YYYY-MM-DD 过期」。
+fn fmt_expiry(expires_at: i64) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    if now >= expires_at {
+        format!("已于 {} 过期", fmt_date(expires_at))
+    } else {
+        format!("{} 到期", fmt_date(expires_at))
+    }
+}
+
+/// Unix 秒 → UTC「YYYY-MM-DD」。civil-from-days 算法（Howard Hinnant），
+/// 纯函数、不引 chrono，方便测试。
+fn fmt_date(unix_secs: i64) -> String {
+    let days = unix_secs.div_euclid(86_400);
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+// ── 帮助浮层（? 打开 / ? 或 Esc 关闭）────────────────────────────────────
+
+fn draw_help(f: &mut Frame, area: Rect) {
+    let w = 64.min(area.width.saturating_sub(4));
+    let h = 18.min(area.height.saturating_sub(2));
+    let rect = Rect {
+        x: area.x + (area.width - w) / 2,
+        y: area.y + (area.height - h) / 2,
+        width: w,
+        height: h,
+    };
+    f.render_widget(Clear, rect);
+
+    let rows: [(&str, &str, &str, &str); 9] = [
         ("j / k", "上下移动", "/", "搜索三平台"),
         ("Tab", "下一个歌单", "a", "加入当前歌单"),
         ("⇧Tab", "上一个歌单", "K / J", "歌单内调序"),
@@ -795,7 +916,8 @@ fn draw_help(f: &mut Frame, area: Rect) {
         ("空格", "暂停 / 继续", "v", "列表 / 播放页"),
         ("n / p", "下一首 / 上一首", "m", "循环模式"),
         ("h / l", "进度 ±5s", "b", "封面 Unicode/ASCII"),
-        ("+ / -", "音量 ±5", "Esc / q", "返回歌单 / 退出"),
+        ("+ / -", "音量 ±5", "L", "登录状态"),
+        ("", "", "Esc / q", "返回歌单 / 退出"),
     ];
     let mut lines: Vec<Line> = vec![Line::raw("")];
     for (k1, d1, k2, d2) in rows {
@@ -913,7 +1035,7 @@ fn trunc(s: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::{LyricsState, Platform, Playlist, Quality};
+    use crate::models::{LoginState, LyricsState, Platform, PlatformLoginInfo, Playlist, Quality};
     use crate::playlist::PlayQueue;
     use ratatui::backend::TestBackend;
     use ratatui::Terminal;
@@ -978,12 +1100,32 @@ mod tests {
             view: ViewMode::List,
             logo_ascii: false,
             show_queue: false,
+            show_login: false,
+            login_infos: Vec::new(),
+            login_task: None,
             show_help: false,
             quality: Quality::Exhigh,
             login_netease: true,
             login_qq: true,
             login_bilibili: false,
         }
+    }
+
+    /// 把 TestBackend 缓冲区里的可见文本拼出来，供内容断言用。
+    /// 宽字符（CJK）占两个单元格，要按显示宽度跳过续格，否则中文会被空格拆开。
+    fn buffer_text(term: &Terminal<TestBackend>) -> String {
+        let buf = term.backend().buffer();
+        let mut out = String::new();
+        for y in 0..buf.area.height {
+            let mut x = 0u16;
+            while x < buf.area.width {
+                let sym = buf[(x, y)].symbol();
+                out.push_str(sym);
+                x += UnicodeWidthStr::width(sym).max(1) as u16;
+            }
+            out.push('\n');
+        }
+        out
     }
 
     /// ratatui 会在越界的 Rect 上 panic，而这里的布局全是手算的减法。
@@ -1000,16 +1142,18 @@ mod tests {
         ];
         for (w, h) in sizes {
             for view in [ViewMode::List, ViewMode::Play] {
-                for (queue, help, searching) in [
-                    (false, false, false),
-                    (true, false, false),
-                    (false, true, false),
-                    (false, false, true),
+                for (queue, help, searching, login) in [
+                    (false, false, false, false),
+                    (true, false, false, false),
+                    (false, true, false, false),
+                    (false, false, true, false),
+                    (false, false, false, true),
                 ] {
                     let mut app = demo_app();
                     app.view = view;
                     app.show_queue = queue;
                     app.show_help = help;
+                    app.show_login = login;
                     if searching {
                         app.focus = FocusPane::Search;
                     }
@@ -1019,6 +1163,57 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// 登录浮层要能把三种状态、账号和过期时间全部摆出来。
+    #[test]
+    fn login_overlay_shows_platform_states() {
+        let mut app = demo_app();
+        app.show_login = true;
+        app.login_infos = vec![
+            PlatformLoginInfo {
+                platform: Platform::Netease,
+                state: LoginState::LoggedIn,
+                account: None,
+                expires_at: Some(4_102_444_800), // 2100-01-01
+                note: None,
+            },
+            PlatformLoginInfo {
+                platform: Platform::Qq,
+                state: LoginState::NotLoggedIn,
+                account: None,
+                expires_at: None,
+                note: Some("退出 TUI 后执行 mixly login --platform qq".into()),
+            },
+            PlatformLoginInfo {
+                platform: Platform::Bilibili,
+                state: LoginState::Expired,
+                account: Some("测试UP".into()),
+                expires_at: Some(1_600_000_000), // 2020-09-13
+                note: Some("平台校验未通过（登录已失效），请重新扫码登录".into()),
+            },
+        ];
+        let mut term = Terminal::new(TestBackend::new(120, 34)).unwrap();
+        term.draw(|f| draw(f, &app)).unwrap();
+        let text = buffer_text(&term);
+        assert!(text.contains("登录状态"), "缺标题: {text}");
+        assert!(text.contains("已登录"), "缺已登录: {text}");
+        assert!(text.contains("未登录"), "缺未登录: {text}");
+        assert!(text.contains("已失效"), "缺已失效: {text}");
+        assert!(text.contains("测试UP"), "缺账号名: {text}");
+        assert!(text.contains("2100-01-01 到期"), "缺未来到期时间: {text}");
+        assert!(text.contains("已于 2020-09-13 过期"), "缺已过期时间: {text}");
+    }
+
+    /// 拉取中、还没拿到任何结果时要有明确的加载提示。
+    #[test]
+    fn login_overlay_shows_loading_hint_before_first_fetch() {
+        let mut app = demo_app();
+        app.show_login = true;
+        app.login_task = None; // 无任务：提示按 L 重新检查
+        let mut term = Terminal::new(TestBackend::new(120, 34)).unwrap();
+        term.draw(|f| draw(f, &app)).unwrap();
+        assert!(buffer_text(&term).contains("按 L 重新检查"));
     }
 
     /// 播放页的封面 + 信息块要作为一个整体水平居中。
@@ -1169,6 +1364,21 @@ mod tests {
             .map(|s| s.content.matches('▊').count())
             .sum::<usize>();
         assert_eq!(filled, VOL_CELLS);
+    }
+
+    #[test]
+    fn fmt_date_matches_known_days() {
+        assert_eq!(fmt_date(0), "1970-01-01");
+        assert_eq!(fmt_date(86_400), "1970-01-02");
+        assert_eq!(fmt_date(-86_400), "1969-12-31");
+        assert_eq!(fmt_date(1_700_000_000), "2023-11-14");
+        assert_eq!(fmt_date(4_102_444_800), "2100-01-01");
+    }
+
+    #[test]
+    fn fmt_expiry_distinguishes_past_and_future() {
+        assert_eq!(fmt_expiry(1_600_000_000), "已于 2020-09-13 过期");
+        assert_eq!(fmt_expiry(4_102_444_800), "2100-01-01 到期");
     }
 
     #[test]

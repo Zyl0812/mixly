@@ -21,6 +21,8 @@ pub use config::{
     preferred_platform_from_config, quality_from_config, resolve_proxy, save_config, AppPaths,
     Config, ProxyDecision,
 };
-pub use models::{LyricsState, Platform, PlayMode, Playlist, Quality, Song};
+pub use models::{
+    LoginState, LyricsState, Platform, PlatformLoginInfo, PlayMode, Playlist, Quality, Song,
+};
 pub use playlist::{PlayQueue, PlaylistStore};
 pub use relay::{range_response_meta, AudioRelay, TrackSource};
