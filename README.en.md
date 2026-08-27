@@ -100,6 +100,8 @@ mixly search "海阔天空" --platform all
 mixly play "晴天"                            # play by song name
 mixly play qq <song_id>                      # exact: platform + id
 mixly play bilibili BV1xx411c7mD             # BV id / av id / video URL
+mixly parts BV1xx411c7mD                     # multi-part video: list every part
+mixly play bilibili BV1xx411c7mD --all-parts # multi-part video: play all in order
 ```
 
 ### Manage playlists
@@ -167,9 +169,10 @@ mixly tui
 | `j` / `k` | Move |
 | `Enter` | Play selection |
 | `Space` | Pause / resume |
-| `n` / `p` | Next / previous |
+| `n` / `N` | Next / previous |
 | `/` | Search |
 | `a` | Add search hit to playlist |
+| `p` | Bilibili multi-part panel (Tab to focus, Enter plays a part, `a` adds one part, `A` adds all) |
 | `+` / `-` | Volume |
 | `h` / `l` | Seek ±5s |
 | `m` | Cycle play mode |

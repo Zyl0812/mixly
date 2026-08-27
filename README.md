@@ -100,6 +100,8 @@ mixly search "海阔天空" --platform all
 mixly play "晴天"                            # 歌名直接播
 mixly play qq <song_id>                      # 平台 + id 精确播
 mixly play bilibili BV1xx411c7mD             # BV 号 / av 号 / 视频 URL
+mixly parts BV1xx411c7mD                     # 多 P 视频：列出每个分 P 的标题
+mixly play bilibili BV1xx411c7mD --all-parts # 多 P 视频：全部按顺序连播
 ```
 
 ### 配置歌单
@@ -167,9 +169,10 @@ mixly tui
 | `j` / `k` | 上下移动 |
 | `Enter` | 播放选中项 |
 | `Space` | 暂停 / 继续 |
-| `n` / `p` | 下一首 / 上一首 |
+| `n` / `N` | 下一首 / 上一首 |
 | `/` | 搜索 |
 | `a` | 把搜索结果加入歌单 |
+| `p` | B站分 P 面板（Tab 切焦点，Enter 播选中 P，`a` 加单 P，`A` 加整个视频） |
 | `+` / `-` | 音量 |
 | `h` / `l` | 快退 / 快进 5 秒 |
 | `m` | 切换播放模式 |
