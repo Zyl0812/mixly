@@ -443,6 +443,11 @@ impl ApiClient {
         }
     }
 
+    /// Bilibili 视频的全部分 P 列表（需要已登录）。
+    pub async fn bilibili_parts(&self, id: &str) -> Result<bilibili::VideoParts> {
+        self.bilibili.resolve_parts(id).await
+    }
+
     pub async fn play_url(&self, platform: Platform, id: &str) -> Result<String> {
         self.play_url_with_quality(platform, id, self.quality).await
     }
@@ -680,6 +685,34 @@ fn video_to_song(v: &ResolvedVideo) -> Song {
         artists,
         album: v.tname.clone(),
         duration_ms: v.duration_ms,
+        cover_url: v.pic.clone(),
+    }
+}
+
+/// 分 P 列表 + 选中项 → 公共 Song（id 为规范 BV 引用；多 P 时歌名带 P 序号与分 P 标题）。
+pub fn bilibili_part_song(v: &bilibili::VideoParts, part: &bilibili::VideoPart) -> Song {
+    let name = if v.parts.len() > 1 {
+        let sub = part.part.trim();
+        if sub.is_empty() || sub == v.title {
+            format!("{}（P{}）", v.title, part.page)
+        } else {
+            format!("{}（P{}·{}）", v.title, part.page, sub)
+        }
+    } else {
+        v.title.clone()
+    };
+    let artists: Vec<String> = if v.author.is_empty() {
+        Vec::new()
+    } else {
+        vec![v.author.clone()]
+    };
+    Song {
+        platform: Platform::Bilibili,
+        id: bilibili::canonical_id(&v.bvid, part.page),
+        name,
+        artists,
+        album: v.tname.clone(),
+        duration_ms: part.duration_ms,
         cover_url: v.pic.clone(),
     }
 }

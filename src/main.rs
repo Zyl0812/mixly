@@ -1,8 +1,10 @@
+use std::io::IsTerminal;
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
 use clap::Parser;
+use mixly::api::{bilibili_part_song, canonical_id, has_explicit_page, VideoParts};
 use mixly::cli::{
     Cli, Commands, ConfigCmd, LocalCmd, LoginPlatform, PlatformArg, PlaylistCmd, PreferArg,
     SkillCmd, StatusLineCmd,
@@ -136,12 +138,15 @@ async fn async_main(
             random,
             platform,
             playlist,
+            all_parts,
         } => {
             cmd_play_resolve(
                 api, &store, &paths, &cfg, targets, r#loop, random, platform, playlist, prefer,
+                all_parts,
             )
             .await
         }
+        Commands::Parts { id } => cmd_parts(&api, &id).await,
         Commands::Login { platform } => {
             let p = login_platform_to_platform(platform);
             api.login_qr(p).await
@@ -482,6 +487,7 @@ async fn cmd_play_resolve(
     search_platform: PlatformArg,
     force_playlist: bool,
     prefer: Platform,
+    all_parts: bool,
 ) -> Result<()> {
     let api = Arc::new(api);
 
@@ -489,6 +495,13 @@ async fn cmd_play_resolve(
     if targets.len() == 2 {
         if let Some(platform) = Platform::parse(&targets[0]) {
             let id = targets[1].as_str();
+            // B站未显式指定分 P 时：先拉分 P 列表，多 P 走选择/连播逻辑
+            if platform == Platform::Bilibili
+                && !has_explicit_page(id)
+                && play_bilibili_by_ref(&api, paths, cfg, id, loop_flag, random, all_parts).await?
+            {
+                return Ok(());
+            }
             let song = resolve_song_for_platform_id(&api, paths, platform, id).await?;
             if random {
                 eprintln!("提示: 单曲播放忽略 --random");
@@ -553,6 +566,160 @@ async fn cmd_play_resolve(
         random,
     )
     .await
+}
+
+/// `parts` 命令：列出 B 站视频全部分 P。
+async fn cmd_parts(api: &ApiClient, id: &str) -> Result<()> {
+    let v = api.bilibili_parts(id).await?;
+    println!("「{}」 UP主：{}，共 {} P", v.title, v.author, v.parts.len());
+    print_parts_list(&v);
+    Ok(())
+}
+
+fn print_parts_list(v: &VideoParts) {
+    for p in &v.parts {
+        let dur = p
+            .duration_ms
+            .map(fmt_duration)
+            .unwrap_or_else(|| "--:--".to_string());
+        let part = if p.part.trim().is_empty() {
+            format!("P{}", p.page)
+        } else {
+            p.part.clone()
+        };
+        println!(
+            "  {:>3}. {}  {}  id={}",
+            p.page,
+            part,
+            dur,
+            canonical_id(&v.bvid, p.page)
+        );
+    }
+}
+
+fn fmt_duration(ms: u64) -> String {
+    let s = ms / 1000;
+    if s >= 3600 {
+        format!("{}:{:02}:{:02}", s / 3600, s % 3600 / 60, s % 60)
+    } else {
+        format!("{}:{:02}", s / 60, s % 60)
+    }
+}
+
+enum PartChoice {
+    All,
+    One(usize),
+    Cancel,
+}
+
+/// 交互式分 P 选择：列清单 → 读序号 / a（全部连播）/ q（取消），回车默认第 1 P。
+fn prompt_part_selection(v: &VideoParts) -> Result<PartChoice> {
+    println!("「{}」 UP主：{}，共 {} P：", v.title, v.author, v.parts.len());
+    print_parts_list(v);
+    loop {
+        eprint!(
+            "选择分 P [1-{}]，a=全部连播，q=取消（回车=第 1 P）：",
+            v.parts.len()
+        );
+        let mut line = String::new();
+        if std::io::stdin().read_line(&mut line)? == 0 {
+            return Ok(PartChoice::Cancel); // EOF（如管道被关闭）
+        }
+        let t = line.trim();
+        if t.is_empty() {
+            return Ok(PartChoice::One(0));
+        }
+        if t.eq_ignore_ascii_case("q") {
+            return Ok(PartChoice::Cancel);
+        }
+        if t.eq_ignore_ascii_case("a") {
+            return Ok(PartChoice::All);
+        }
+        if let Ok(n) = t.parse::<usize>() {
+            if (1..=v.parts.len()).contains(&n) {
+                return Ok(PartChoice::One(n - 1));
+            }
+        }
+        eprintln!("输入无效，请重新输入。");
+    }
+}
+
+/// B站视频（未显式指定分 P）的播放入口。返回 Ok(false) 表示需回退默认单曲流程。
+async fn play_bilibili_by_ref(
+    api: &Arc<ApiClient>,
+    paths: &AppPaths,
+    cfg: &mixly::Config,
+    id: &str,
+    loop_flag: bool,
+    random: bool,
+    all_parts: bool,
+) -> Result<bool> {
+    let parts = match api.bilibili_parts(id).await {
+        Ok(v) => v,
+        Err(e) => {
+            // 未登录/网络失败等：回退到旧的单曲解析流程（那边有降级逻辑）
+            warn!(id, error = %e, "fetch bilibili parts failed; fallback to single resolve");
+            return Ok(false);
+        }
+    };
+    if parts.parts.len() <= 1 {
+        // 单 P：按原逻辑走
+        return Ok(false);
+    }
+
+    let all_songs = |parts: &VideoParts| -> Vec<Song> {
+        parts.parts.iter().map(|p| bilibili_part_song(parts, p)).collect()
+    };
+    let queue_mode = |loop_flag: bool| {
+        if loop_flag {
+            PlayMode::LoopAll
+        } else {
+            PlayMode::Sequential
+        }
+    };
+    let one_mode = |loop_flag: bool| {
+        if loop_flag {
+            PlayMode::LoopOne
+        } else {
+            PlayMode::Sequential
+        }
+    };
+
+    if all_parts {
+        if random {
+            eprintln!("提示: --all-parts 按分 P 顺序连播，忽略 --random");
+        }
+        println!("「{}」共 {} P，按顺序连播。", parts.title, parts.parts.len());
+        play_songs(api.clone(), paths, cfg, all_songs(&parts), queue_mode(loop_flag), None).await?;
+        return Ok(true);
+    }
+
+    if std::io::stdin().is_terminal() {
+        match prompt_part_selection(&parts)? {
+            PartChoice::All => {
+                println!("「{}」共 {} P，按顺序连播。", parts.title, parts.parts.len());
+                play_songs(api.clone(), paths, cfg, all_songs(&parts), queue_mode(loop_flag), None)
+                    .await?;
+            }
+            PartChoice::One(idx) => {
+                let song = bilibili_part_song(&parts, &parts.parts[idx]);
+                play_songs(api.clone(), paths, cfg, vec![song], one_mode(loop_flag), None).await?;
+            }
+            PartChoice::Cancel => println!("已取消播放。"),
+        }
+        return Ok(true);
+    }
+
+    // 非交互（脚本/agent 调用）：保持旧行为播第 1 P，并提示如何选 P
+    eprintln!(
+        "提示：「{}」共 {} P，默认播放第 1 P。查看分 P：mixly parts {id}；选 P：URL 加 ?p=N 或用 {}:pN；全部连播加 --all-parts。",
+        parts.title,
+        parts.parts.len(),
+        parts.bvid
+    );
+    let song = bilibili_part_song(&parts, &parts.parts[0]);
+    play_songs(api.clone(), paths, cfg, vec![song], one_mode(loop_flag), None).await?;
+    Ok(true)
 }
 
 async fn resolve_song_for_platform_id(

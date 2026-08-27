@@ -155,6 +155,18 @@ pub enum Commands {
         /// 强制当作本地歌单名（不搜索歌曲）
         #[arg(long)]
         playlist: bool,
+        /// B站多分 P 视频：不弹选择，直接按顺序连播全部 P
+        #[arg(long)]
+        all_parts: bool,
+    },
+    /// 列出 B 站视频的全部分 P（序号 / 标题 / 时长 / 可播放 id）
+    ///
+    /// 示例：
+    ///   mixly parts BV1xx411c7mD
+    ///   mixly parts https://www.bilibili.com/video/BV1xx/
+    Parts {
+        /// BV 号、av 号或视频 URL
+        id: String,
     },
     /// 扫码登录指定平台
     Login {

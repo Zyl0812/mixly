@@ -151,6 +151,25 @@ pub fn parse_canonical_id(id: &str) -> Option<(String, u32)> {
     None
 }
 
+/// 输入里是否显式指定了分 P（URL `?p=N` 或规范 ID `BV...:pN`）。
+pub fn has_explicit_page(input: &str) -> bool {
+    let input = input.trim();
+    if let Some((bvid, p)) = input.split_once(":p") {
+        return is_valid_bvid(bvid) && p.parse::<u32>().map(|n| n >= 1).unwrap_or(false);
+    }
+    if let Ok(url) = reqwest::Url::parse(input) {
+        return url.query_pairs().any(|(k, _)| k == "p");
+    }
+    false
+}
+
+/// 输入（BV/AV/URL/分P 或规范歌单 ID）→ 视频引用。
+fn parse_ref_or_err(input: &str) -> Result<VideoRef> {
+    parse_video_ref(input)
+        .or_else(|| parse_canonical_id(input).map(|(bvid, page)| VideoRef::Bvid { bvid, page }))
+        .ok_or_else(|| anyhow!("无法识别 Bilibili 视频「{input}」，请使用 BV 号、av 号或视频 URL"))
+}
+
 /// 视频页面 Referer（CDN 反盗链需要精确到视频页）。
 pub fn video_referer(id: &str) -> String {
     match parse_canonical_id(id) {
@@ -504,12 +523,25 @@ impl BilibiliClient {
     /// 解析输入（BV/AV/URL/分P 或已规范化的歌单 ID）并定位 cid。
     pub async fn resolve_video(&self, input: &str) -> Result<ResolvedVideo> {
         self.require_login().await?;
-        let reference = parse_video_ref(input)
-            .or_else(|| parse_canonical_id(input).map(|(bvid, page)| VideoRef::Bvid { bvid, page }))
-            .ok_or_else(|| {
-                anyhow!("无法识别 Bilibili 视频「{input}」，请使用 BV 号、av 号或视频 URL")
-            })?;
-        let (bvid, data) = match &reference {
+        let reference = parse_ref_or_err(input)?;
+        let (bvid, data) = self.view_for_ref(&reference).await?;
+        let page = match &reference {
+            VideoRef::Bvid { page, .. } | VideoRef::Av { page, .. } => *page,
+        };
+        map_view(&data, &bvid, page)
+    }
+
+    /// 解析输入并返回视频的全部分 P 列表（每 P 的序号/标题/cid/时长）。
+    pub async fn resolve_parts(&self, input: &str) -> Result<VideoParts> {
+        self.require_login().await?;
+        let reference = parse_ref_or_err(input)?;
+        let (bvid, data) = self.view_for_ref(&reference).await?;
+        map_parts(&data, &bvid)
+    }
+
+    /// 按引用拉取视频详情，并补全 bvid（av 号入参时从详情回填）。
+    async fn view_for_ref(&self, reference: &VideoRef) -> Result<(String, Value)> {
+        let (bvid, data) = match reference {
             VideoRef::Bvid { bvid, .. } => {
                 let data = self.view(bvid, None).await?;
                 (bvid.clone(), data)
@@ -527,10 +559,7 @@ impl BilibiliClient {
         if bvid.is_empty() {
             bail!("Bilibili 视频详情缺少 bvid");
         }
-        let page = match &reference {
-            VideoRef::Bvid { page, .. } | VideoRef::Av { page, .. } => *page,
-        };
-        map_view(&data, &bvid, page)
+        Ok((bvid, data))
     }
 
     // ── DASH 音频取链 ──
@@ -686,6 +715,84 @@ pub struct ResolvedVideo {
     pub tname: Option<String>,
     pub duration_ms: Option<u64>,
     pub pic: Option<String>,
+}
+
+/// 分 P 列表中的单条（对应视频详情 `pages[i]`）。
+#[derive(Debug, Clone)]
+pub struct VideoPart {
+    pub page: u32,
+    pub cid: u64,
+    pub part: String,
+    pub duration_ms: Option<u64>,
+}
+
+/// 视频详情中的完整分 P 列表。
+#[derive(Debug, Clone)]
+pub struct VideoParts {
+    pub bvid: String,
+    pub title: String,
+    pub author: String,
+    pub tname: Option<String>,
+    pub pic: Option<String>,
+    pub parts: Vec<VideoPart>,
+}
+
+/// 视频详情 `data` → 全部分 P 列表（纯函数，脱敏夹具可测）。
+fn map_parts(data: &Value, bvid: &str) -> Result<VideoParts> {
+    let pages = data
+        .get("pages")
+        .and_then(|p| p.as_array())
+        .cloned()
+        .unwrap_or_default();
+    if pages.is_empty() {
+        bail!("视频「{bvid}」缺少分 P 信息");
+    }
+    let mut parts = Vec::with_capacity(pages.len());
+    for (i, info) in pages.iter().enumerate() {
+        let cid = info.get("cid").and_then(|c| c.as_u64()).unwrap_or(0);
+        if cid == 0 {
+            bail!("视频「{bvid}」第 {} P 缺少 cid", i + 1);
+        }
+        let page = info
+            .get("page")
+            .and_then(|n| n.as_u64())
+            .map(|n| n as u32)
+            .unwrap_or(i as u32 + 1);
+        let part = info
+            .get("part")
+            .and_then(|t| t.as_str())
+            .unwrap_or("")
+            .to_string();
+        let duration_ms = info
+            .get("duration")
+            .and_then(|d| d.as_u64())
+            .map(|secs| secs.saturating_mul(1000));
+        parts.push(VideoPart {
+            page,
+            cid,
+            part,
+            duration_ms,
+        });
+    }
+    Ok(VideoParts {
+        bvid: bvid.to_string(),
+        title: data
+            .get("title")
+            .and_then(|t| t.as_str())
+            .unwrap_or("")
+            .to_string(),
+        author: data["owner"]
+            .get("name")
+            .and_then(|n| n.as_str())
+            .unwrap_or("")
+            .to_string(),
+        tname: data
+            .get("tname")
+            .and_then(|t| t.as_str())
+            .map(|s| s.to_string()),
+        pic: data.get("pic").and_then(|p| p.as_str()).and_then(abs_url),
+        parts,
+    })
 }
 
 // ── 登录 cookie 提取 ─────────────────────────────────────────────────────
@@ -1284,6 +1391,39 @@ mod tests {
         let mut no_pages = v.clone();
         no_pages["data"].as_object_mut().unwrap().remove("pages");
         assert!(map_view(&no_pages["data"], "BV1xx411c7mD", 1).is_err());
+    }
+
+    #[test]
+    fn fixture_map_parts_lists_all_pages() {
+        let v = fixture("view_multi_page.json");
+        let parts = map_parts(&v["data"], "BV1xx411c7mD").unwrap();
+        assert_eq!(parts.title, "示例视频标题");
+        assert_eq!(parts.author, "示例UP主");
+        assert_eq!(parts.tname.as_deref(), Some("音乐"));
+        assert_eq!(parts.parts.len(), 3);
+        assert_eq!(parts.parts[0].page, 1);
+        assert_eq!(parts.parts[0].cid, 700001);
+        assert_eq!(parts.parts[0].part, "P1");
+        assert_eq!(parts.parts[0].duration_ms, Some(100_000));
+        assert_eq!(parts.parts[2].page, 3);
+        assert_eq!(parts.parts[2].cid, 700003);
+        // 缺失 pages → 报错
+        let mut no_pages = v.clone();
+        no_pages["data"].as_object_mut().unwrap().remove("pages");
+        assert!(map_parts(&no_pages["data"], "BV1xx411c7mD").is_err());
+    }
+
+    #[test]
+    fn explicit_page_detection() {
+        assert!(!has_explicit_page("BV1xx411c7mD"));
+        assert!(!has_explicit_page("av123456"));
+        assert!(!has_explicit_page("https://www.bilibili.com/video/BV1xx411c7mD"));
+        assert!(has_explicit_page("BV1xx411c7mD:p2"));
+        assert!(has_explicit_page("https://www.bilibili.com/video/BV1xx411c7mD?p=2"));
+        assert!(has_explicit_page("https://www.bilibili.com/video/BV1xx411c7mD?p=1&spm=x"));
+        // 非法分 P 后缀不算显式
+        assert!(!has_explicit_page("BV1xx411c7mD:p0"));
+        assert!(!has_explicit_page("BV1xx411c7mD:pabc"));
     }
 
     #[test]
