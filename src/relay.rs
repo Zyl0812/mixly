@@ -105,7 +105,7 @@ impl AudioRelay {
                         let cl = serve_client.clone();
                         tokio::spawn(async move {
                             if let Err(e) = handle_conn(stream, st, cl).await {
-                                debug!(error = %e, "relay connection ended");
+                                warn!(error = %e, "relay connection ended with error");
                             }
                         });
                     }
@@ -234,7 +234,7 @@ async fn handle_conn(
         return Ok(());
     }
     let generation = current.generation;
-    let mut track = current.source;
+    let track = current.source;
     let _cache_guard = current.cache;
 
     match proxy_stream(
@@ -243,6 +243,8 @@ async fn handle_conn(
         &track,
         range.as_deref(),
         method == "HEAD",
+        &state,
+        generation,
     )
     .await
     {
@@ -259,46 +261,59 @@ async fn handle_conn(
                 write_simple(&mut stream, 410, "Gone", b"stale track").await?;
                 return Ok(());
             }
-            // One refresh retry on failure (expired link / 403).
-            warn!(error = ?e, "relay upstream failed; trying refresh once");
-            if let Some(ref hook) = track.refresh {
-                match hook().await {
-                    Ok(new_url) if !new_url.is_empty() => {
-                        track.url = new_url.clone();
-                        let still_current = {
-                            let mut g = state.lock().await;
-                            if let Some(cur) = g
-                                .current
-                                .as_mut()
-                                .filter(|current| current.generation == generation)
-                            {
-                                cur.source.url = new_url;
-                                true
-                            } else {
-                                false
-                            }
-                        };
-                        if !still_current {
-                            write_simple(&mut stream, 410, "Gone", b"stale track").await?;
-                            return Ok(());
-                        }
-                        proxy_stream(
-                            &mut stream,
-                            &client,
-                            &track,
-                            range.as_deref(),
-                            method == "HEAD",
-                        )
-                        .await
-                    }
-                    Ok(_) => Err(anyhow!("refresh returned empty url")),
-                    Err(re) => Err(re).context("refresh play url"),
-                }
-            } else {
-                Err(e)
+            // 响应头尚未发给 mpv 时补一个 502，让 mpv 走自己的错误处理/重连；
+            // 头已发出则只能断开（body 已交付的字节数与头部承诺不一致时再写数据会污染流）。
+            if e.downcast_ref::<ProxyFailure>()
+                .is_some_and(|pf| !pf.headers_sent)
+            {
+                let _ = write_simple(&mut stream, 502, "Bad Gateway", b"upstream unavailable").await;
             }
+            Err(e)
         }
     }
+}
+
+/// 单条 relay 连接允许的上游尝试上限。B 站 CDN 约 25-30 分钟强制断连一次，
+/// 长视频一次播放可能续传十几次，上限给足但保留防死循环兜底。
+const MAX_UPSTREAM_ATTEMPTS: usize = 64;
+
+/// 上游返回的错误状态（401/403 等），触发播放链接刷新。
+#[derive(Debug)]
+struct UpstreamStatus(reqwest::StatusCode);
+
+impl std::fmt::Display for UpstreamStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "upstream status {}", self.0)
+    }
+}
+
+impl std::error::Error for UpstreamStatus {}
+
+/// 中继彻底失败：携带"是否已向下游发过响应头"，供 handle_conn 决定能否补写 502。
+#[derive(Debug)]
+struct ProxyFailure {
+    source: anyhow::Error,
+    headers_sent: bool,
+}
+
+impl std::fmt::Display for ProxyFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:#}", self.source)
+    }
+}
+
+impl std::error::Error for ProxyFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.source.as_ref())
+    }
+}
+
+/// 单次上游尝试的进度：响应头是否已发、下一个待投递字节的资源绝对偏移、资源总长。
+#[derive(Default)]
+struct AttemptProgress {
+    headers_sent: bool,
+    next_byte: u64,
+    total: Option<u64>,
 }
 
 async fn proxy_stream(
@@ -307,11 +322,124 @@ async fn proxy_stream(
     track: &TrackSource,
     range: Option<&str>,
     head_only: bool,
+    state: &Arc<Mutex<RelayState>>,
+    generation: u64,
 ) -> Result<()> {
     if let Some(path) = track.local_cache.as_ref() {
         return serve_local_file(stream, path, range, head_only).await;
     }
 
+    let mut track = track.clone();
+    let mut progress = AttemptProgress::default();
+    let mut retried_same_url = false;
+    let mut last_err: Option<anyhow::Error> = None;
+
+    for attempt in 1..=MAX_UPSTREAM_ATTEMPTS {
+        // 曲目已切换则放弃本连接（handle_conn 负责回 410）。
+        let still_current = state
+            .lock()
+            .await
+            .current
+            .as_ref()
+            .is_some_and(|current| current.generation == generation);
+        if !still_current {
+            return Err(anyhow!("stale track"));
+        }
+
+        // 头已发出后只能按断点续传：从已交付偏移继续拉，裸写 body 给 mpv。
+        let effective_range;
+        if progress.headers_sent {
+            effective_range = Some(format!("bytes={}-", progress.next_byte));
+        } else {
+            effective_range = range.map(str::to_string);
+        }
+
+        match proxy_attempt(
+            &mut *stream,
+            client,
+            &track,
+            effective_range.as_deref(),
+            head_only,
+            &mut progress,
+        )
+        .await
+        {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                let is_status = e.downcast_ref::<UpstreamStatus>().is_some();
+                warn!(
+                    attempt,
+                    headers_sent = progress.headers_sent,
+                    next_byte = progress.next_byte,
+                    error = ?e,
+                    "relay upstream attempt failed"
+                );
+                last_err = Some(e);
+
+                // 状态错误（链接过期/403）直接刷新；传输错误先用原链接断点续传一次，
+                // 仍失败再刷新（B 站 CDN 强断长连接时旧链接通常仍有效，避免无谓刷新）。
+                let mut refreshed = false;
+                if is_status || retried_same_url {
+                    match refresh_track_url(state, generation, &mut track).await {
+                        Ok(ok) => refreshed = ok,
+                        Err(re) => warn!(error = ?re, "refresh play url failed"),
+                    }
+                }
+                if refreshed {
+                    retried_same_url = false;
+                } else if is_status || retried_same_url {
+                    break; // 无法刷新或刷新后仍失败，重试无意义
+                } else {
+                    retried_same_url = true;
+                }
+            }
+        }
+    }
+
+    Err(ProxyFailure {
+        source: last_err.unwrap_or_else(|| anyhow!("upstream attempts exhausted")),
+        headers_sent: progress.headers_sent,
+    }
+    .into())
+}
+
+/// 调用曲目的 refresh hook 换新播放链接，并同步到共享状态（后续 mpv 重连直接用新链接）。
+async fn refresh_track_url(
+    state: &Arc<Mutex<RelayState>>,
+    generation: u64,
+    track: &mut TrackSource,
+) -> Result<bool> {
+    let Some(hook) = track.refresh.clone() else {
+        return Ok(false);
+    };
+    let new_url = hook().await.context("refresh play url")?;
+    if new_url.is_empty() {
+        return Ok(false);
+    }
+    let mut g = state.lock().await;
+    let Some(cur) = g
+        .current
+        .as_mut()
+        .filter(|current| current.generation == generation)
+    else {
+        return Ok(false); // 曲目已切换
+    };
+    cur.source.url = new_url.clone();
+    track.url = new_url;
+    info!(generation, "relay play url refreshed");
+    Ok(true)
+}
+
+/// 单次上游拉取。`progress.headers_sent` 为 true 时处于断点续传：不再向下游写响应头，
+/// 校验上游返回的起始偏移后只转发 body，对 mpv 完全透明。
+async fn proxy_attempt(
+    stream: &mut TcpStream,
+    client: &reqwest::Client,
+    track: &TrackSource,
+    range: Option<&str>,
+    head_only: bool,
+    progress: &mut AttemptProgress,
+) -> Result<()> {
     let mut headers = cdn_headers(track.platform, track.referer.as_deref());
     if let Some(r) = range {
         headers.insert(
@@ -329,55 +457,105 @@ async fn proxy_stream(
 
     let status = resp.status();
     if status.as_u16() == 403 || status.as_u16() == 401 {
-        return Err(anyhow!("upstream status {status}"));
+        return Err(UpstreamStatus(status).into());
+    }
+    // 续传时 416 说明已交付到资源末尾（如最后一字节后连接被重置），视为完成。
+    if progress.headers_sent && status.as_u16() == 416 {
+        debug!(next_byte = progress.next_byte, "resume hit end of resource (416)");
+        return Ok(());
     }
     if !(status.is_success() || status.as_u16() == 206) {
-        return Err(anyhow!("upstream status {status}"));
+        return Err(UpstreamStatus(status).into());
     }
 
     let status_code = status.as_u16();
-    let content_type = resp
-        .headers()
-        .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("application/octet-stream")
-        .to_string();
-    let content_length = resp
-        .headers()
-        .get(reqwest::header::CONTENT_LENGTH)
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.to_string());
     let content_range = resp
         .headers()
         .get(reqwest::header::CONTENT_RANGE)
         .and_then(|v| v.to_str().ok())
-        .map(|s| s.to_string());
-    let accept_ranges = resp
+        .and_then(parse_content_range);
+    let content_length = resp
         .headers()
-        .get(reqwest::header::ACCEPT_RANGES)
+        .get(reqwest::header::CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok())
-        .unwrap_or("bytes")
-        .to_string();
+        .and_then(|s| s.parse::<u64>().ok());
 
-    // If upstream ignored Range and we asked for one, synthesize 206 when possible is hard
-    // without full body; prefer forwarding upstream semantics.
-    let reason = if status_code == 206 {
-        "Partial Content"
+    // 本次 body 首字节的资源偏移 + 需要丢弃的前导字节数（上游未按预期偏移响应时）。
+    let (first_byte, mut skip) = if progress.headers_sent {
+        let expected = progress.next_byte;
+        match content_range {
+            Some((start, _, _)) if start > expected => {
+                return Err(anyhow!(
+                    "upstream resumed at {start}, expected {expected}"
+                ));
+            }
+            Some((start, _, _)) => (start, expected - start),
+            // 上游忽略 Range 回 200：从头读，丢弃已交付的 expected 字节。
+            None => (0, expected),
+        }
     } else {
-        "OK"
+        (content_range.map(|(start, _, _)| start).unwrap_or(0), 0)
     };
 
-    let mut out = format!("HTTP/1.1 {status_code} {reason}\r\n");
-    out.push_str(&format!("Content-Type: {content_type}\r\n"));
-    out.push_str(&format!("Accept-Ranges: {accept_ranges}\r\n"));
-    if let Some(cl) = &content_length {
-        out.push_str(&format!("Content-Length: {cl}\r\n"));
+    // 资源总长校验：刷新出的新链接若指向不同资源（如码率变了），续传会拼出错位数据。
+    let total = content_range
+        .and_then(|(_, _, total)| total)
+        .or(if status_code == 200 { content_length } else { None });
+    if progress.headers_sent {
+        if let (Some(got), Some(want)) = (total, progress.total) {
+            if got != want {
+                return Err(anyhow!("upstream resource changed: total {want} -> {got}"));
+            }
+        }
     }
-    if let Some(cr) = &content_range {
-        out.push_str(&format!("Content-Range: {cr}\r\n"));
+
+    if !progress.headers_sent {
+        // 先落进度再写头：头写失败说明下游连接已坏，重试也只会失败退出，
+        // 避免"头发了一半又重发一遍"污染流。
+        progress.headers_sent = true;
+        progress.next_byte = first_byte;
+        progress.total = total;
+
+        let content_type = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("application/octet-stream")
+            .to_string();
+        let content_length_s = resp
+            .headers()
+            .get(reqwest::header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.to_string());
+        let content_range_s = resp
+            .headers()
+            .get(reqwest::header::CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.to_string());
+        let accept_ranges = resp
+            .headers()
+            .get(reqwest::header::ACCEPT_RANGES)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("bytes")
+            .to_string();
+
+        let reason = if status_code == 206 {
+            "Partial Content"
+        } else {
+            "OK"
+        };
+        let mut out = format!("HTTP/1.1 {status_code} {reason}\r\n");
+        out.push_str(&format!("Content-Type: {content_type}\r\n"));
+        out.push_str(&format!("Accept-Ranges: {accept_ranges}\r\n"));
+        if let Some(cl) = &content_length_s {
+            out.push_str(&format!("Content-Length: {cl}\r\n"));
+        }
+        if let Some(cr) = &content_range_s {
+            out.push_str(&format!("Content-Range: {cr}\r\n"));
+        }
+        out.push_str("Connection: close\r\n\r\n");
+        stream.write_all(out.as_bytes()).await?;
     }
-    out.push_str("Connection: close\r\n\r\n");
-    stream.write_all(out.as_bytes()).await?;
 
     if head_only {
         stream.flush().await?;
@@ -387,10 +565,29 @@ async fn proxy_stream(
     let mut body = resp.bytes_stream();
     while let Some(chunk) = body.next().await {
         let chunk = chunk.context("read upstream body")?;
-        stream.write_all(&chunk).await?;
+        if skip >= chunk.len() as u64 {
+            skip -= chunk.len() as u64;
+            continue;
+        }
+        let data: &[u8] = if skip > 0 { &chunk[skip as usize..] } else { &chunk };
+        skip = 0;
+        stream.write_all(data).await?;
+        progress.next_byte += data.len() as u64;
     }
     stream.flush().await?;
     Ok(())
+}
+
+/// 解析 `Content-Range: bytes <start>-<end>/<total>`（total 可为 `*`）。
+fn parse_content_range(value: &str) -> Option<(u64, u64, Option<u64>)> {
+    let rest = value.trim().strip_prefix("bytes ")?;
+    let (range, total) = rest.split_once('/')?;
+    let (start, end) = range.split_once('-')?;
+    Some((
+        start.trim().parse().ok()?,
+        end.trim().parse().ok()?,
+        total.trim().parse().ok(),
+    ))
 }
 
 /// 从本地预取文件提供音频，正确处理 `Range`（与 CDN 中继语义一致）。
@@ -736,5 +933,141 @@ mod tests {
         } else {
             panic!("no header/body split");
         }
+    }
+
+    /// CDN 中段断连：relay 应按已转发偏移透明续传，mpv 看到单个响应头 + 完整 body。
+    #[tokio::test]
+    async fn relay_resumes_mid_stream() {
+        let mock = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_port = mock.local_addr().unwrap().port();
+        let body = vec![b'A'; 1000];
+        let body_mock = body.clone();
+        tokio::spawn(async move {
+            // 第一次：承诺 1000 字节，发 400 字节后断连。
+            let (mut sock, _) = mock.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await.unwrap();
+            let head = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 1000\r\nConnection: close\r\n\r\n";
+            sock.write_all(head.as_bytes()).await.unwrap();
+            sock.write_all(&body_mock[..400]).await.unwrap();
+            drop(sock); // 提前关闭，hyper 因 Content-Length 未达而报错
+
+            // 第二次：应带 Range: bytes=400-，回 206 续传剩余部分。
+            let (mut sock, _) = mock.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let n = sock.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]);
+            assert!(
+                req.to_ascii_lowercase().contains("range: bytes=400-"),
+                "resume range missing: {req}"
+            );
+            let head = "HTTP/1.1 206 Partial Content\r\nContent-Type: application/octet-stream\r\nContent-Range: bytes 400-999/1000\r\nContent-Length: 600\r\nConnection: close\r\n\r\n";
+            sock.write_all(head.as_bytes()).await.unwrap();
+            sock.write_all(&body_mock[400..]).await.unwrap();
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let relay = AudioRelay::start(client).await.unwrap();
+        relay
+            .set_track(TrackSource {
+                url: format!("http://127.0.0.1:{mock_port}/audio"),
+                platform: Platform::Netease,
+                refresh: None,
+                local_cache: None,
+                referer: None,
+            })
+            .await;
+
+        let mut sock = TcpStream::connect(format!("127.0.0.1:{}", relay.port()))
+            .await
+            .unwrap();
+        let path = relay.current_url();
+        let path = path.split_once("/current").unwrap().1;
+        let req = format!(
+            "GET /current{path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+        );
+        sock.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = Vec::new();
+        sock.read_to_end(&mut resp).await.unwrap();
+        let text = String::from_utf8_lossy(&resp);
+        assert!(
+            text.starts_with("HTTP/1.1 200"),
+            "got: {}",
+            text.lines().next().unwrap_or("")
+        );
+        // 响应头只能出现一次（续传不得重写头部）
+        assert_eq!(
+            resp.windows(8).filter(|w| *w == b"HTTP/1.1").count(),
+            1,
+            "duplicate head in stream"
+        );
+        let pos = resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        assert_eq!(&resp[pos + 4..], &body[..], "reassembled body mismatch");
+    }
+
+    /// 初始 403：调用 refresh hook 换新链接后重试成功，且共享状态中的链接被更新。
+    #[tokio::test]
+    async fn relay_refreshes_url_on_403() {
+        // 永远 403 的“旧 CDN”
+        let bad = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bad_port = bad.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut sock, _) = bad.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await.unwrap();
+            sock.write_all(
+                b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        });
+        // 正常的“新 CDN”
+        let good = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let good_port = good.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut sock, _) = good.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await.unwrap();
+            sock.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello",
+            )
+            .await
+            .unwrap();
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let relay = AudioRelay::start(client).await.unwrap();
+        relay
+            .set_track(TrackSource {
+                url: format!("http://127.0.0.1:{bad_port}/audio"),
+                platform: Platform::Netease,
+                refresh: Some(Arc::new(move || -> RefreshFuture {
+                    Box::pin(
+                        async move { Ok(format!("http://127.0.0.1:{good_port}/audio")) },
+                    )
+                })),
+                local_cache: None,
+                referer: None,
+            })
+            .await;
+
+        let mut sock = TcpStream::connect(format!("127.0.0.1:{}", relay.port()))
+            .await
+            .unwrap();
+        let path = relay.current_url();
+        let path = path.split_once("/current").unwrap().1;
+        let req = format!(
+            "GET /current{path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+        );
+        sock.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = Vec::new();
+        sock.read_to_end(&mut resp).await.unwrap();
+        let text = String::from_utf8_lossy(&resp);
+        assert!(
+            text.starts_with("HTTP/1.1 200"),
+            "got: {}",
+            text.lines().next().unwrap_or("")
+        );
+        assert!(text.ends_with("hello"));
     }
 }
