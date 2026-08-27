@@ -79,6 +79,9 @@ pub fn draw(f: &mut Frame, app: &App) {
     if app.show_queue && app.view == ViewMode::List && !app.queue.is_empty() {
         draw_queue_overlay(f, area, app);
     }
+    if app.show_parts {
+        draw_parts_overlay(f, area, app);
+    }
     if app.show_help {
         draw_help(f, area);
     }
@@ -169,10 +172,10 @@ fn draw_hints(f: &mut Frame, area: Rect, app: &App) {
     f.render_widget(Block::default().style(t::strip()), area);
     let text = match app.view {
         ViewMode::List => {
-            " j / k 移动   Tab 切歌单   Enter 播放   K / J 调序   a 加入歌单   Q 队列   / 搜索   v 播放页   ? 全部快捷键"
+            " j / k 移动   Tab 切歌单   Enter 播放   a 加入歌单   p 分P面板   Q 队列   / 搜索   v 播放页   ? 全部快捷键"
         }
         ViewMode::Play => {
-            " 空格 暂停   n / p 切歌   h / l ±5s   + / - 音量   m 模式   v 列表   / 搜索   ? 全部快捷键"
+            " 空格 暂停   n / N 切歌   h / l ±5s   + / - 音量   m 模式   v 列表   / 搜索   ? 全部快捷键"
         }
     };
     f.render_widget(
@@ -478,6 +481,90 @@ fn draw_queue_overlay(f: &mut Frame, area: Rect, app: &App) {
         ]),
         rows[1],
     );
+}
+
+// ── B站分 P 面板（p 打开 / p 或 Esc 关闭，Tab 切焦点）────────────────────
+
+/// 分 P 面板宽度
+const PARTS_W: u16 = 64;
+
+fn draw_parts_overlay(f: &mut Frame, area: Rect, app: &App) {
+    let Some(v) = app.parts.as_ref() else {
+        return;
+    };
+    let w = PARTS_W.min(area.width.saturating_sub(4));
+    let h = ((v.parts.len() as u16) + 4).min(area.height.saturating_sub(4));
+    if w < 24 || h < 6 {
+        return;
+    }
+    let rect = Rect {
+        x: area.x + (area.width.saturating_sub(w)) / 2,
+        y: area.y + (area.height.saturating_sub(h)) / 2,
+        width: w,
+        height: h,
+    };
+    f.render_widget(Clear, rect);
+
+    // 焦点在面板时边框用强调色，一眼看出 Tab 切没切过来
+    let border_style = if app.parts_focused { t::accent() } else { t::line() };
+    let footer = if app.parts_focused {
+        " Enter 播放此 P · a 加此 P · A 加全部 · Tab 返回 · p/Esc 关 "
+    } else {
+        " Tab 进入面板 · p/Esc 关闭 "
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(border_style)
+        .title(Span::styled(
+            format!(
+                " 分 P · {}（共 {} P） ",
+                trunc(&v.title, w.saturating_sub(16) as usize),
+                v.parts.len()
+            ),
+            t::bold_accent(),
+        ))
+        .title_bottom(Span::styled(footer, t::faint()))
+        .style(Style::default().bg(t::RAISED));
+    let inner = block.inner(rect);
+    f.render_widget(block, rect);
+
+    let cur = app.parts_cursor;
+    let view_h = inner.height as usize;
+    let start = window_start(cur, v.parts.len(), view_h);
+    let items: Vec<ListItem> = v
+        .parts
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            let selected = i == cur && app.parts_focused;
+            let width = inner.width;
+            let name = if p.part.trim().is_empty() {
+                format!("P{}", p.page)
+            } else {
+                p.part.clone()
+            };
+            ListItem::new(spread(
+                vec![
+                    Span::styled(
+                        format!("{:>3} ", p.page),
+                        if selected { t::accent() } else { t::faint() },
+                    ),
+                    Span::styled(
+                        trunc(&name, width.saturating_sub(14) as usize),
+                        if selected {
+                            t::bold_accent()
+                        } else {
+                            Style::default().fg(t::TEXT)
+                        },
+                    ),
+                ],
+                vec![Span::styled(fmt_ms(p.duration_ms), t::faint())],
+                width,
+            ))
+        })
+        .collect();
+    render_list_at(f, inner, items, cur, start);
 }
 
 // ── 播放页 ──────────────────────────────────────────────────────────────
@@ -908,15 +995,16 @@ fn draw_help(f: &mut Frame, area: Rect) {
     };
     f.render_widget(Clear, rect);
 
-    let rows: [(&str, &str, &str, &str); 9] = [
+    let rows: [(&str, &str, &str, &str); 10] = [
         ("j / k", "上下移动", "/", "搜索三平台"),
-        ("Tab", "下一个歌单", "a", "加入当前歌单"),
-        ("⇧Tab", "上一个歌单", "K / J", "歌单内调序"),
-        ("Enter", "播放选中", "Q", "播放队列浮层"),
-        ("空格", "暂停 / 继续", "v", "列表 / 播放页"),
-        ("n / p", "下一首 / 上一首", "m", "循环模式"),
-        ("h / l", "进度 ±5s", "b", "封面 Unicode/ASCII"),
-        ("+ / -", "音量 ±5", "L", "登录状态"),
+        ("Tab", "切歌单/分P焦点", "a", "加入当前歌单"),
+        ("⇧Tab", "上一个歌单", "A", "整个视频入歌单"),
+        ("Enter", "播放选中", "K / J", "歌单内调序"),
+        ("空格", "暂停 / 继续", "Q", "播放队列浮层"),
+        ("n / N", "下一首 / 上一首", "p", "分 P 面板"),
+        ("h / l", "进度 ±5s", "m", "循环模式"),
+        ("+ / -", "音量 ±5", "v", "列表 / 播放页"),
+        ("b", "封面 Unicode/ASCII", "L", "登录状态"),
         ("", "", "Esc / q", "返回歌单 / 退出"),
     ];
     let mut lines: Vec<Line> = vec![Line::raw("")];
@@ -1104,6 +1192,10 @@ mod tests {
             login_infos: Vec::new(),
             login_task: None,
             show_help: false,
+            show_parts: false,
+            parts: None,
+            parts_cursor: 0,
+            parts_focused: false,
             quality: Quality::Exhigh,
             login_netease: true,
             login_qq: true,
@@ -1165,6 +1257,41 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// 分 P 面板：所有终端尺寸下不 panic，且能列出分 P 标题。
+    #[test]
+    fn parts_overlay_renders_and_lists_titles() {
+        use crate::api::{VideoPart, VideoParts};
+        let mut app = demo_app();
+        app.show_parts = true;
+        app.parts_focused = true;
+        app.parts_cursor = 1;
+        app.parts = Some(VideoParts {
+            bvid: "BV1xx411c7mD".into(),
+            title: "示例合集".into(),
+            author: "示例UP主".into(),
+            tname: Some("音乐".into()),
+            pic: None,
+            parts: (1..=50)
+                .map(|i| VideoPart {
+                    page: i,
+                    cid: 700000 + i as u64,
+                    part: format!("第 {i} 讲"),
+                    duration_ms: Some(180_000),
+                })
+                .collect(),
+        });
+        for (w, h) in [(120u16, 34u16), (80, 24), (40, 10)] {
+            let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+            term.draw(|f| draw(f, &app))
+                .unwrap_or_else(|e| panic!("{w}x{h} 分 P 面板渲染失败: {e}"));
+        }
+        let mut term = Terminal::new(TestBackend::new(120, 34)).unwrap();
+        term.draw(|f| draw(f, &app)).unwrap();
+        let text = buffer_text(&term);
+        assert!(text.contains("分 P"), "面板标题应出现: {text}");
+        assert!(text.contains("第 2 讲"), "选中行应出现: {text}");
     }
 
     /// 登录浮层要能把三种状态、账号和过期时间全部摆出来。

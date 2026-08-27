@@ -14,7 +14,7 @@ use tracing::warn;
 
 use super::events::{poll_event, AppEvent};
 use super::ui;
-use crate::api::ApiClient;
+use crate::api::{bilibili_part_song, has_explicit_page, ApiClient, VideoParts};
 use crate::config::ProxyDecision;
 use crate::lyrics::lyrics_state_from_lrc;
 use crate::models::{
@@ -83,6 +83,13 @@ pub struct App {
     pub login_task: Option<tokio::task::JoinHandle<Vec<PlatformLoginInfo>>>,
     /// ? 切换：快捷键浮层
     pub show_help: bool,
+    /// p 切换：B站分 P 面板（选中歌曲是 B 站视频时拉取全部分 P）
+    pub show_parts: bool,
+    /// 分 P 面板内容；None 表示未打开过
+    pub parts: Option<VideoParts>,
+    pub parts_cursor: usize,
+    /// 分 P 面板是否持有焦点（Tab 在主列表与面板间切换）
+    pub parts_focused: bool,
     /// 顶栏展示用
     pub quality: Quality,
     pub login_netease: bool,
@@ -138,6 +145,10 @@ pub async fn run_tui(deps: TuiDeps) -> Result<()> {
         login_infos: Vec::new(),
         login_task: None,
         show_help: false,
+        show_parts: false,
+        parts: None,
+        parts_cursor: 0,
+        parts_focused: false,
         quality: deps.quality,
         login_netease: deps.api.is_logged_in(Platform::Netease),
         login_qq: deps.api.is_logged_in(Platform::Qq),
@@ -295,15 +306,19 @@ async fn run_loop(
 
         match ev {
             AppEvent::Quit => break,
-            // Esc 先退出搜索结果视图，没有搜索结果时才退出程序
+            // Esc 先关分 P 面板，再退出搜索结果视图，最后才退出程序
             AppEvent::Escape => {
-                if app.search_results.is_empty() {
+                if app.show_parts {
+                    close_parts(app);
+                    app.status_message = "已关闭分 P 面板".into();
+                } else if app.search_results.is_empty() {
                     break;
+                } else {
+                    app.search_results.clear();
+                    app.search_cursor = 0;
+                    app.focus = FocusPane::Songs;
+                    app.status_message = "已返回歌单".into();
                 }
-                app.search_results.clear();
-                app.search_cursor = 0;
-                app.focus = FocusPane::Songs;
-                app.status_message = "已返回歌单".into();
             }
             AppEvent::ToggleHelp => app.show_help = true,
             AppEvent::ToggleQueue => {
@@ -334,56 +349,130 @@ async fn run_loop(
                     "封面：Unicode".into()
                 };
             }
-            AppEvent::NextPlaylist => shift_playlist(app, 1),
-            AppEvent::PrevPlaylist => shift_playlist(app, -1),
-            AppEvent::Up => match app.focus {
-                FocusPane::Songs => {
-                    if app.song_cursor > 0 {
-                        app.song_cursor -= 1;
-                    }
+            AppEvent::NextPlaylist => {
+                if app.show_parts {
+                    app.parts_focused = !app.parts_focused;
+                    app.status_message = if app.parts_focused {
+                        "焦点：分 P 面板（j/k 选 P，Enter 播放，a 加此 P，A 加全部）".into()
+                    } else {
+                        "焦点：主列表".into()
+                    };
+                } else {
+                    shift_playlist(app, 1);
                 }
-                FocusPane::Search => {
-                    if app.search_cursor > 0 {
-                        app.search_cursor -= 1;
-                    }
+            }
+            AppEvent::PrevPlaylist => {
+                if app.show_parts {
+                    app.parts_focused = !app.parts_focused;
+                } else {
+                    shift_playlist(app, -1);
                 }
-            },
-            AppEvent::Down => match app.focus {
-                FocusPane::Songs => {
-                    let len = app
-                        .playlists
-                        .get(app.playlist_cursor)
-                        .map(|p| p.songs.len())
-                        .unwrap_or(0);
-                    if app.song_cursor + 1 < len {
-                        app.song_cursor += 1;
+            }
+            AppEvent::Up => {
+                if app.show_parts && app.parts_focused {
+                    if app.parts_cursor > 0 {
+                        app.parts_cursor -= 1;
                     }
-                }
-                FocusPane::Search => {
-                    if app.search_cursor + 1 < app.search_results.len() {
-                        app.search_cursor += 1;
-                    }
-                }
-            },
-            AppEvent::Enter => match app.focus {
-                FocusPane::Songs => {
-                    if let Some(pl) = app.playlists.get(app.playlist_cursor) {
-                        app.queue = PlayQueue::from_songs(pl.songs.clone());
-                        app.queue.jump(app.song_cursor);
-                        if let Err(e) = load_current(app, deps).await {
-                            app.error = Some(e.to_string());
+                } else {
+                    match app.focus {
+                        FocusPane::Songs => {
+                            if app.song_cursor > 0 {
+                                app.song_cursor -= 1;
+                            }
+                        }
+                        FocusPane::Search => {
+                            if app.search_cursor > 0 {
+                                app.search_cursor -= 1;
+                            }
                         }
                     }
                 }
-                FocusPane::Search => {
-                    if let Some(song) = app.search_results.get(app.search_cursor).cloned() {
-                        app.queue = PlayQueue::from_songs(vec![song]);
-                        if let Err(e) = load_current(app, deps).await {
-                            app.error = Some(e.to_string());
+            }
+            AppEvent::Down => {
+                if app.show_parts && app.parts_focused {
+                    let len = app.parts.as_ref().map(|v| v.parts.len()).unwrap_or(0);
+                    if app.parts_cursor + 1 < len {
+                        app.parts_cursor += 1;
+                    }
+                } else {
+                    match app.focus {
+                        FocusPane::Songs => {
+                            let len = app
+                                .playlists
+                                .get(app.playlist_cursor)
+                                .map(|p| p.songs.len())
+                                .unwrap_or(0);
+                            if app.song_cursor + 1 < len {
+                                app.song_cursor += 1;
+                            }
+                        }
+                        FocusPane::Search => {
+                            if app.search_cursor + 1 < app.search_results.len() {
+                                app.search_cursor += 1;
+                            }
                         }
                     }
                 }
-            },
+            }
+            AppEvent::Enter => {
+                if app.show_parts && app.parts_focused {
+                    // 焦点在分 P 面板：播选中的那一 P
+                    if let Some(v) = app.parts.clone() {
+                        if let Some(part) = v.parts.get(app.parts_cursor) {
+                            let song = bilibili_part_song(&v, part);
+                            app.queue = PlayQueue::from_songs(vec![song]);
+                            close_parts(app);
+                            if let Err(e) = load_current(app, deps).await {
+                                app.error = Some(e.to_string());
+                            }
+                        }
+                    }
+                } else {
+                    match app.focus {
+                        FocusPane::Songs => {
+                            // 歌单播放：选中的 B 站多 P 视频就地展开为全部 P，从 P1 播起，
+                            // 播完继续歌单后续曲目
+                            let pl_songs = app
+                                .playlists
+                                .get(app.playlist_cursor)
+                                .map(|pl| pl.songs.clone());
+                            if let Some(mut songs) = pl_songs {
+                                if let Some(sel) = songs.get(app.song_cursor).cloned() {
+                                    let expanded = expand_bilibili_parts(&deps.api, sel).await;
+                                    if let Some(parts) = expanded {
+                                        app.status_message =
+                                            format!("多 P 视频：已展开 {} P 连播", parts.len());
+                                        songs.splice(app.song_cursor..app.song_cursor + 1, parts);
+                                    }
+                                }
+                                app.queue = PlayQueue::from_songs(songs);
+                                app.queue.jump(app.song_cursor);
+                                if let Err(e) = load_current(app, deps).await {
+                                    app.error = Some(e.to_string());
+                                }
+                            }
+                        }
+                        FocusPane::Search => {
+                            if let Some(song) =
+                                app.search_results.get(app.search_cursor).cloned()
+                            {
+                                // B 站多 P 视频：默认按 P 顺序从第一个开始连播
+                                let songs = expand_bilibili_parts(&deps.api, song.clone())
+                                    .await
+                                    .unwrap_or_else(|| vec![song]);
+                                if songs.len() > 1 {
+                                    app.status_message =
+                                        format!("多 P 视频：共 {} P，按顺序连播", songs.len());
+                                }
+                                app.queue = PlayQueue::from_songs(songs);
+                                if let Err(e) = load_current(app, deps).await {
+                                    app.error = Some(e.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             AppEvent::Space => {
                 let player = deps.player.lock().await;
                 let _ = player.toggle_pause().await;
@@ -408,11 +497,20 @@ async fn run_loop(
                 app.status_message = "输入关键词后按 Enter 搜索，Esc 取消".into();
             }
             AppEvent::Add => {
-                if let (Some(song), Some(pl)) = (
+                if app.show_parts && app.parts_focused {
+                    // 分 P 面板：单 P 加入当前歌单
+                    if let Some(v) = app.parts.clone() {
+                        if let Some(part) = v.parts.get(app.parts_cursor) {
+                            let song = bilibili_part_song(&v, part);
+                            add_songs_to_current_playlist(app, deps, vec![song]);
+                        }
+                    }
+                } else if let (Some(song), Some(pl)) = (
                     app.search_results.get(app.search_cursor).cloned(),
                     app.playlists.get(app.playlist_cursor),
                 ) {
-                    match deps.store.add_song(&pl.id, song) {
+                    let pl_id = pl.id.clone();
+                    match deps.store.add_song(&pl_id, song) {
                         Ok(_) => {
                             app.playlists = deps.store.list().unwrap_or_default();
                             app.status_message = "已加入歌单".into();
@@ -423,6 +521,17 @@ async fn run_loop(
                     app.status_message = "请先选中搜索结果与目标歌单".into();
                 }
             }
+            AppEvent::AddAll => {
+                // 分 P 面板开着（不限焦点）：整个视频的全部 P 加入当前歌单
+                if let Some(v) = app.parts.clone().filter(|_| app.show_parts) {
+                    let songs: Vec<Song> =
+                        v.parts.iter().map(|p| bilibili_part_song(&v, p)).collect();
+                    add_songs_to_current_playlist(app, deps, songs);
+                } else {
+                    app.status_message = "先按 p 打开 B 站视频的分 P 面板".into();
+                }
+            }
+            AppEvent::ToggleParts => toggle_parts(app, deps).await,
             AppEvent::VolumeUp => nudge_volume(app, deps, 5.0).await,
             AppEvent::VolumeDown => nudge_volume(app, deps, -5.0).await,
             AppEvent::SeekForward => {
@@ -471,6 +580,94 @@ fn shift_playlist(app: &mut App, delta: i32) {
     app.search_cursor = 0;
     app.focus = FocusPane::Songs;
     app.view = ViewMode::List;
+}
+
+fn close_parts(app: &mut App) {
+    app.show_parts = false;
+    app.parts = None;
+    app.parts_cursor = 0;
+    app.parts_focused = false;
+}
+
+/// p：开/关 B站分 P 面板。打开时按选中歌曲（搜索结果或歌单条目）拉取全部分 P。
+async fn toggle_parts(app: &mut App, deps: &TuiDeps) {
+    if app.show_parts {
+        close_parts(app);
+        return;
+    }
+    let song = match app.focus {
+        FocusPane::Songs => app
+            .playlists
+            .get(app.playlist_cursor)
+            .and_then(|pl| pl.songs.get(app.song_cursor))
+            .cloned(),
+        FocusPane::Search => app.search_results.get(app.search_cursor).cloned(),
+    };
+    let Some(song) = song else {
+        app.status_message = "没有选中的歌曲".into();
+        return;
+    };
+    if song.platform != Platform::Bilibili {
+        app.status_message = "仅 B 站视频支持分 P".into();
+        return;
+    }
+    app.status_message = "拉取分 P 列表…".into();
+    match deps.api.bilibili_parts(&song.id).await {
+        Ok(v) if v.parts.len() > 1 => {
+            let n = v.parts.len();
+            app.parts = Some(v);
+            app.parts_cursor = 0;
+            app.parts_focused = false;
+            app.show_parts = true;
+            app.status_message = format!("共 {n} P，Tab 切到分 P 面板选择");
+        }
+        Ok(_) => app.status_message = "该视频只有一个分 P".into(),
+        Err(e) => app.error = Some(format!("分 P 拉取失败: {e}")),
+    }
+}
+
+/// B 站多 P 视频（未显式指定 P）展开为按 P 顺序的全部条目；否则返回 None。
+async fn expand_bilibili_parts(api: &ApiClient, song: Song) -> Option<Vec<Song>> {
+    if song.platform != Platform::Bilibili || has_explicit_page(&song.id) {
+        return None;
+    }
+    match api.bilibili_parts(&song.id).await {
+        Ok(v) if v.parts.len() > 1 => {
+            Some(v.parts.iter().map(|p| bilibili_part_song(&v, p)).collect())
+        }
+        Ok(_) => None,
+        Err(e) => {
+            warn!(id = %song.id, error = %e, "expand bilibili parts failed; play as single");
+            None
+        }
+    }
+}
+
+/// 一组歌曲加入当前选中歌单并刷新本地缓存的歌单列表。
+fn add_songs_to_current_playlist(app: &mut App, deps: &TuiDeps, songs: Vec<Song>) {
+    let Some(pl) = app.playlists.get(app.playlist_cursor) else {
+        app.status_message = "没有选中的歌单".into();
+        return;
+    };
+    let total = songs.len();
+    let pl_id = pl.id.clone();
+    let pl_name = pl.name.clone();
+    let mut added = 0usize;
+    for song in songs {
+        match deps.store.add_song(&pl_id, song) {
+            Ok(_) => added += 1,
+            Err(e) => {
+                app.error = Some(format!("加入歌单失败: {e}"));
+                break;
+            }
+        }
+    }
+    app.playlists = deps.store.list().unwrap_or_default();
+    app.status_message = if total <= 1 {
+        "已加入歌单".into()
+    } else {
+        format!("已把 {added}/{total} P 加入歌单「{pl_name}」")
+    };
 }
 
 /// `+` / `-` 调音量。失败不再吞掉——音量看不见就是当初被删掉的原因。

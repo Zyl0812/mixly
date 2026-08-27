@@ -14,6 +14,10 @@ pub enum AppEvent {
     Prev,
     Search,
     Add,
+    /// A：分 P 面板打开时把整个视频的全部 P 加入当前歌单
+    AddAll,
+    /// p：B站分 P 面板（显示全部分 P，Tab 切焦点后可选 P 播放/入歌单）
+    ToggleParts,
     /// 当前歌单内：选中曲上移一位
     MoveSongUp,
     /// 当前歌单内：选中曲下移一位
@@ -93,9 +97,11 @@ fn map_key_normal(key: KeyEvent) -> AppEvent {
         KeyCode::Enter => AppEvent::Enter,
         KeyCode::Char(' ') => AppEvent::Space,
         KeyCode::Char('n') => AppEvent::Next,
-        KeyCode::Char('p') => AppEvent::Prev,
+        KeyCode::Char('N') => AppEvent::Prev,
         KeyCode::Char('/') => AppEvent::Search,
         KeyCode::Char('a') => AppEvent::Add,
+        KeyCode::Char('A') => AppEvent::AddAll,
+        KeyCode::Char('p') => AppEvent::ToggleParts,
         KeyCode::Char('+') | KeyCode::Char('=') => AppEvent::VolumeUp,
         KeyCode::Char('-') => AppEvent::VolumeDown,
         KeyCode::Right | KeyCode::Char('l') => AppEvent::SeekForward,
@@ -129,6 +135,9 @@ mod tests {
         assert_eq!(map_key_normal(key('L')), AppEvent::ToggleLogin);
         assert_eq!(map_key_normal(key('?')), AppEvent::ToggleHelp);
         assert_eq!(map_key_normal(key('q')), AppEvent::Quit);
+        assert_eq!(map_key_normal(key('p')), AppEvent::ToggleParts);
+        assert_eq!(map_key_normal(key('N')), AppEvent::Prev);
+        assert_eq!(map_key_normal(key('A')), AppEvent::AddAll);
     }
 
     /// 方案 C：Tab 从「切焦点」改成「切歌单」，⇧Tab 反向。
