@@ -1108,6 +1108,8 @@ mod tests {
             login_netease: true,
             login_qq: true,
             login_bilibili: false,
+            last_progress_pos: 0.0,
+            last_progress_at: std::time::Instant::now(),
         }
     }
 

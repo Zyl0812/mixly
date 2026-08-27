@@ -163,6 +163,11 @@ impl MpvPlayer {
         Ok(())
     }
 
+    pub async fn seek_absolute(&self, pos: f64) -> Result<()> {
+        self.command(json!(["seek", pos, "absolute"])).await?;
+        Ok(())
+    }
+
     pub async fn snapshot(&self) -> Result<PlaybackSnapshot> {
         let time_pos = self.get_number("time-pos").await.unwrap_or(0.0);
         let duration = self.get_number("duration").await.unwrap_or(0.0);

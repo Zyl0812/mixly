@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use crossterm::event::{DisableMouseCapture, EnableMouseCapture};
@@ -88,7 +88,13 @@ pub struct App {
     pub login_netease: bool,
     pub login_qq: bool,
     pub login_bilibili: bool,
+    /// 卡顿看门狗：上次观测到 time_pos 前进时的位置与时刻。
+    pub last_progress_pos: f64,
+    pub last_progress_at: Instant,
 }
+
+/// 网络中断导致 time_pos 停滞超过这个时长（且未暂停、未 eof）就判定为卡死，触发重连。
+const STALL_TIMEOUT: Duration = Duration::from_secs(8);
 
 pub struct TuiDeps {
     pub api: Arc<ApiClient>,
@@ -136,6 +142,8 @@ pub async fn run_tui(deps: TuiDeps) -> Result<()> {
         login_netease: deps.api.is_logged_in(Platform::Netease),
         login_qq: deps.api.is_logged_in(Platform::Qq),
         login_bilibili: deps.api.is_logged_in(Platform::Bilibili),
+        last_progress_pos: 0.0,
+        last_progress_at: Instant::now(),
     };
 
     let result = run_loop(&mut terminal, &mut app, &deps).await;
@@ -183,6 +191,7 @@ async fn run_loop(
         // Snapshot under lock, but NEVER call load_current while holding the player mutex
         // (load_current re-locks the same non-reentrant tokio Mutex → deadlock on EOF).
         let mut should_load_next = false;
+        let mut stalled = false;
         {
             let mut player = deps.player.lock().await;
             if let Err(e) = player.ensure_alive().await {
@@ -200,11 +209,16 @@ async fn run_loop(
                     crate::api::should_load_after_eof(app.snap.eof, eof_latched, advanced);
                 eof_latched = new_latch;
                 should_load_next = load;
+                stalled = !should_load_next && note_progress_and_check_stall(app);
             }
         }
         if should_load_next {
             if let Err(e) = load_after_eof(app, deps).await {
                 app.error = Some(e.to_string());
+            }
+        } else if stalled {
+            if let Err(e) = recover_stalled_playback(app, deps).await {
+                app.error = Some(format!("卡顿重连失败: {e}"));
             }
         }
 
@@ -495,6 +509,38 @@ fn advance_after_load_failure(queue: &mut PlayQueue) -> bool {
     queue.mode != PlayMode::LoopOne && queue.advance()
 }
 
+/// 是否处于「本该前进却没前进」的卡顿观察窗口：有当前曲目、未暂停、未 eof、time_pos 没变。
+fn is_stall_condition(has_current: bool, paused: bool, eof: bool, progressed: bool) -> bool {
+    has_current && !paused && !eof && !progressed
+}
+
+/// 记录 time_pos 前进情况；未暂停/未 eof 但连续 [`STALL_TIMEOUT`] 没有前进则判定卡死。
+fn note_progress_and_check_stall(app: &mut App) -> bool {
+    let has_current = app.queue.current().is_some();
+    let progressed = (app.snap.time_pos - app.last_progress_pos).abs() > 0.25;
+    if !is_stall_condition(has_current, app.snap.paused, app.snap.eof, progressed) {
+        app.last_progress_pos = app.snap.time_pos;
+        app.last_progress_at = Instant::now();
+        return false;
+    }
+    app.last_progress_at.elapsed() >= STALL_TIMEOUT
+}
+
+/// 网络中断导致 mpv 的流已死时，重新解析播放链接、reload，并跳回卡住前的位置。
+async fn recover_stalled_playback(app: &mut App, deps: &TuiDeps) -> Result<()> {
+    let resume_at = app.snap.time_pos;
+    app.status_message = "播放卡顿，正在重新连接…".into();
+    load_current(app, deps).await?;
+    if resume_at > 0.0 {
+        let player = deps.player.lock().await;
+        player.seek_absolute(resume_at).await?;
+    }
+    app.last_progress_pos = resume_at;
+    app.last_progress_at = Instant::now();
+    app.status_message = format!("已重新连接，跳转到 {resume_at:.0}s");
+    Ok(())
+}
+
 async fn search_all(api: &ApiClient, keyword: &str, prefer: Platform) -> Result<Vec<Song>> {
     // 三平台顺序：首选在前，其余固定顺序补齐；Bilibili 未登录时跳过
     let order = crate::cli::PlatformArg::All.as_online_platforms(prefer);
@@ -588,6 +634,15 @@ async fn load_current(app: &mut App, deps: &TuiDeps) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stall_condition_requires_current_unpaused_not_eof_and_no_progress() {
+        assert!(is_stall_condition(true, false, false, false));
+        assert!(!is_stall_condition(false, false, false, false)); // 没有当前曲目
+        assert!(!is_stall_condition(true, true, false, false)); // 暂停中
+        assert!(!is_stall_condition(true, false, true, false)); // 已 eof
+        assert!(!is_stall_condition(true, false, false, true)); // 正常前进
+    }
 
     #[test]
     fn view_mode_toggles() {
