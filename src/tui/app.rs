@@ -135,6 +135,8 @@ pub struct App {
     pub last_click: Option<(u16, u16, Instant)>,
     /// 拖拽 seek：Some = 正按在进度条上拖动（值为上次实际 seek 的时刻，用于节流）
     pub drag_seek: Option<Instant>,
+    /// 歌名跑马灯的计时起点：切歌时重置，从头开始停顿再滚动
+    pub marquee_epoch: Instant,
     /// b 切换：播放页封面用纯 ASCII 渲染（块字符错位时的回退），默认 Unicode
     pub logo_ascii: bool,
     /// Q 切换：播放队列浮层（方案 C 把常驻队列列换成了按需浮层）
@@ -213,6 +215,7 @@ pub async fn run_tui(deps: TuiDeps) -> Result<()> {
         hits: HitZones::default(),
         last_click: None,
         drag_seek: None,
+        marquee_epoch: Instant::now(),
         logo_ascii: false,
         show_queue: false,
         show_login: false,
@@ -1237,6 +1240,8 @@ async fn load_current(app: &mut App, deps: &TuiDeps) -> Result<()> {
     }
 
     app.status_message = format!("加载中 {}", song.name);
+    // 新歌从头开始滚动歌名
+    app.marquee_epoch = Instant::now();
     let track = deps
         .api
         .resolve_track(&song)

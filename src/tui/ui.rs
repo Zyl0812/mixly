@@ -14,6 +14,8 @@
 //!
 //! 播放页没有底部播放条：进度、音量、模式都在右栏跟歌名同一块里。
 
+use std::time::Instant;
+
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -42,6 +44,12 @@ const QUEUE_W: u16 = 46;
 /// 播放页右栏宽度上限。够放下 46 格进度条和绝大多数歌词行；
 /// 再宽只会把信息块推离封面，整组内容散架。
 const PLAY_INFO_W: u16 = 72;
+/// 跑马灯每格停留毫秒数；主循环约 200ms 一帧，取 250ms 让滚动略慢于重绘
+const MARQUEE_FRAME_MS: u128 = 250;
+/// 切歌后先静止展示的拍数，再开始滚动
+const MARQUEE_DWELL: usize = 6;
+/// 名字循环滚动时首尾之间的间隔
+const MARQUEE_GAP: &str = "    ";
 
 /// 单个视图渲染出的可点击区域。播放页没有 ▶/⏸ 按钮，pause 为 None。
 #[derive(Clone, Copy)]
@@ -77,13 +85,15 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     // 两个视图各有一条进度条 + 音量格，渲染时顺手记下屏幕 Rect 供鼠标命中
     let mut view_hits: Option<ViewHits> = None;
     let mut list_zones = ListZones::default();
+    // 跑马灯相位：两个视图的超长歌名共用同一个时钟
+    let phase = marquee_phase(app.marquee_epoch);
     match app.view {
         ViewMode::List => list_zones = draw_list_body(f, rows[2], app),
-        ViewMode::Play => view_hits = Some(draw_play_body(f, rows[2], app)),
+        ViewMode::Play => view_hits = Some(draw_play_body(f, rows[2], app, phase)),
     }
     rule(f, rows[3]);
     if player_h > 0 {
-        view_hits = Some(draw_player(f, rows[4], app));
+        view_hits = Some(draw_player(f, rows[4], app, phase));
     }
     draw_hints(f, rows[5], app);
 
@@ -853,7 +863,7 @@ fn draw_add_picker_overlay(f: &mut Frame, area: Rect, app: &App) -> Option<Overl
 
 // ── 播放页 ──────────────────────────────────────────────────────────────
 
-fn draw_play_body(f: &mut Frame, area: Rect, app: &App) -> ViewHits {
+fn draw_play_body(f: &mut Frame, area: Rect, app: &App, phase: usize) -> ViewHits {
     // 封面最多占一半宽度；由内嵌 PNG 按当前区域实时渲染，任何尺寸比例都正确。
     let art = logo::render(
         area.width / 2,
@@ -872,7 +882,7 @@ fn draw_play_body(f: &mut Frame, area: Rect, app: &App) -> ViewHits {
     // 光给上限还不够：还得按内容实际宽度收紧，否则只是把一坨靠左的字装进一个居中的空盒子。
     let avail = area.width.saturating_sub(cover_w);
     let inner = PLAY_INFO_W.min(avail).saturating_sub(4) as usize;
-    let (lines, zones) = now_playing_lines(app, area.height as usize, inner);
+    let (lines, zones) = now_playing_lines(app, area.height as usize, inner, phase);
     let info_w = lines
         .iter()
         .map(|l| l.width() as u16)
@@ -935,7 +945,12 @@ struct PlayPageZones {
 /// 右栏的行：歌名 / 歌手 / 专辑 / 进度 / 音量 / 歌词，整块垂直居中。
 /// 播放页没有底部播放条，进度和音量就在这里。
 /// 只造行不渲染 —— 调用方要先量出实际宽度才能把整组内容摆到屏幕中间。
-fn now_playing_lines(app: &App, h: usize, inner: usize) -> (Vec<Line<'static>>, PlayPageZones) {
+fn now_playing_lines(
+    app: &App,
+    h: usize,
+    inner: usize,
+    phase: usize,
+) -> (Vec<Line<'static>>, PlayPageZones) {
     let (name, artist, album, tag) = match app.queue.current() {
         Some(s) => (
             s.name.clone(),
@@ -969,7 +984,8 @@ fn now_playing_lines(app: &App, h: usize, inner: usize) -> (Vec<Line<'static>>, 
         Line::from(vec![
             Span::raw("  "),
             Span::styled(
-                trunc(&name, inner),
+                // 歌名放不下时滚动展示全名（marquee），其余行仍截断
+                marquee(&name, inner, phase),
                 Style::default().fg(t::TEXT).add_modifier(Modifier::BOLD),
             ),
         ]),
@@ -1079,7 +1095,7 @@ fn lyric_lines(app: &App, n: usize, width: usize) -> Vec<Line<'static>> {
 
 // ── 播放条（仅列表页）───────────────────────────────────────────────────
 
-fn draw_player(f: &mut Frame, area: Rect, app: &App) -> ViewHits {
+fn draw_player(f: &mut Frame, area: Rect, app: &App, phase: usize) -> ViewHits {
     f.render_widget(Block::default().style(t::player_strip()), area);
     let rows = Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).split(area);
 
@@ -1110,7 +1126,7 @@ fn draw_player(f: &mut Frame, area: Rect, app: &App) -> ViewHits {
                 Style::default().fg(t::ACCENT_DEEP),
             ),
             Span::styled(
-                trunc(&name, (area.width / 3) as usize),
+                marquee(&name, (area.width / 3) as usize, phase),
                 Style::default().fg(t::TEXT).add_modifier(Modifier::BOLD),
             ),
             Span::raw("   "),
@@ -1482,6 +1498,60 @@ fn trunc(s: &str, max: usize) -> String {
     out.push('…');
     out
 }
+/// 跑马灯时钟：从 epoch 起每 250ms 走一显示格，开头先静止几拍再滚动。
+fn marquee_phase(epoch: Instant) -> usize {
+    ((epoch.elapsed().as_millis() / MARQUEE_FRAME_MS) as usize).saturating_sub(MARQUEE_DWELL)
+}
+
+/// 超长名字的横向滚动：放得下就原样返回；否则在「名字 + 间隔」的循环上取一个
+/// 宽度恰好为 max、随 phase（单位：显示格）滑动的窗口。宽字符不被切半：左边界
+/// 切进字符中间补空格，右边界放不下整个字符也补空格，所以输出宽度恒等于 max。
+fn marquee(s: &str, max: usize, phase: usize) -> String {
+    if max == 0 {
+        return String::new();
+    }
+    if str_width(s) <= max {
+        return s.to_string();
+    }
+    // 展开成显示格序列：宽字符占头格 Some(c) + 续格 None
+    let cycle = format!("{s}{MARQUEE_GAP}");
+    let mut cells: Vec<Option<char>> = Vec::new();
+    for c in cycle.chars() {
+        let w = UnicodeWidthChar::width(c).unwrap_or(0);
+        if w == 0 {
+            continue;
+        }
+        cells.push(Some(c));
+        for _ in 1..w {
+            cells.push(None);
+        }
+    }
+    let total = cells.len();
+    let start = phase % total;
+    let mut out = String::new();
+    let mut i = 0;
+    while i < max {
+        match cells[(start + i) % total] {
+            Some(c) => {
+                let cw = UnicodeWidthChar::width(c).unwrap_or(1);
+                if i + cw > max {
+                    out.push(' ');
+                } else {
+                    out.push(c);
+                }
+                i += cw;
+            }
+            // 窗口左边界正好切进宽字符中间：主字符不可见，补空格占位
+            None => {
+                out.push(' ');
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+
 
 #[cfg(test)]
 mod tests {
@@ -1552,6 +1622,7 @@ mod tests {
             hits: crate::tui::app::HitZones::default(),
             last_click: None,
             drag_seek: None,
+            marquee_epoch: Instant::now(),
             logo_ascii: false,
             show_queue: false,
             show_login: false,
@@ -1880,6 +1951,30 @@ mod tests {
         assert_eq!(str_width("晴天"), 4);
         assert_eq!(trunc("晴天", 4), "晴天");
         assert!(str_width(&trunc("周杰伦的歌单", 6)) <= 6);
+    }
+
+    #[test]
+    fn marquee_passthrough_when_fits() {
+        assert_eq!(marquee("晴天", 10, 3), "晴天");
+        assert_eq!(marquee("晴天", 4, 0), "晴天");
+        assert_eq!(marquee("abc", 0, 5), "");
+    }
+
+    #[test]
+    fn marquee_scrolls_full_cycle_at_exact_width() {
+        // 「周杰伦最长的电影」16 格 + 4 格间隔 = 20 格循环
+        let name = "周杰伦最长的电影";
+        // 任意相位输出宽度都恰好等于窗口宽（宽字符不会被切半）
+        for phase in 0..20 {
+            assert_eq!(str_width(&marquee(name, 8, phase)), 8, "phase={phase}");
+        }
+        assert_eq!(marquee(name, 8, 0), "周杰伦最");
+        assert_eq!(marquee(name, 8, 8), "长的电影");
+        // 越过结尾绕回开头：影 + 4 格间隔 + 周杰
+        // 越过结尾绕回开头：影 + 4 格间隔 + 周
+        assert_eq!(marquee(name, 8, 14), "影    周");
+        // 左边界切进宽字符中间时补空格，右边界放不下的宽字符也补空格
+        assert_eq!(marquee(name, 8, 1), " 杰伦最 ");
     }
 
     #[test]
