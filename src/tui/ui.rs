@@ -26,7 +26,9 @@ use ratatui::widgets::{
 use ratatui::Frame;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use super::app::{App, FocusPane, InputMode, OverlayKind, OverlayZone, RowZone, ViewMode};
+use super::app::{
+    menu_actions, App, FocusPane, InputMode, OverlayKind, OverlayZone, RowZone, ViewMode,
+};
 use super::logo;
 use super::theme as t;
 use crate::models::{LoginState, Platform, Song};
@@ -133,6 +135,8 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     if app.show_login {
         overlays.extend(draw_login_overlay(f, area, app));
     }
+    // 右键菜单永远最顶层
+    overlays.extend(draw_context_menu(f, area, app));
     app.hits.overlays = overlays;
 }
 
@@ -218,7 +222,7 @@ fn draw_hints(f: &mut Frame, area: Rect, app: &App) {
     f.render_widget(Block::default().style(t::strip()), area);
     let text = match app.view {
         ViewMode::List => {
-            " j / k 移动   Tab 切歌单   Enter 播放   a 选歌单加入   p 分P面板   Q 队列   / 搜索   v 播放页   ? 全部快捷键"
+            " j / k 移动   Tab 切歌单   Enter 播放   d 删除   a 选歌单加入   p 分P面板   Q 队列   / 搜索   v 播放页   ? 全部快捷键"
         }
         ViewMode::Play => {
             " 空格 暂停   n / N 切歌   h / l ±5s   + / - 音量   m 模式   v 列表   / 搜索   ? 全部快捷键"
@@ -873,6 +877,72 @@ fn draw_add_picker_overlay(f: &mut Frame, area: Rect, app: &App) -> Option<Overl
         }),
     })
 }
+/// 右键上下文菜单：在锚点（鼠标按下处）弹出，贴右/下边缘时往里收。
+/// 单击菜单项即执行（handle_overlay_click 里 ContextMenu 不需要双击）。
+fn draw_context_menu(f: &mut Frame, area: Rect, app: &App) -> Option<OverlayZone> {
+    let menu = app.context_menu?;
+    let actions = menu_actions(menu.target);
+    if actions.is_empty() {
+        return None;
+    }
+    // 宽 = 最长标签 + 「 ▶ 」前缀 3 格 + 右侧留白 2 格
+    let label_w = actions
+        .iter()
+        .map(|a| str_width(a.label()))
+        .max()
+        .unwrap_or(0);
+    let w = (label_w + 5) as u16;
+    let h = actions.len() as u16 + 2;
+    if area.width < w + 2 || area.height < h + 2 {
+        return None;
+    }
+    let rect = Rect {
+        x: menu.anchor.0.min(area.width - w),
+        y: menu.anchor.1.min(area.height - h),
+        width: w,
+        height: h,
+    };
+    f.render_widget(Clear, rect);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(t::accent())
+        .style(Style::default().bg(t::RAISED));
+    let inner = block.inner(rect);
+    f.render_widget(block, rect);
+    let items: Vec<ListItem> = actions
+        .iter()
+        .enumerate()
+        .map(|(i, a)| {
+            let selected = i == menu.cursor;
+            ListItem::new(Line::from(vec![
+                Span::styled(
+                    if selected { " ▶ " } else { "   " },
+                    if selected { t::accent() } else { t::faint() },
+                ),
+                Span::styled(
+                    a.label().to_string(),
+                    if selected {
+                        t::bold_accent()
+                    } else {
+                        Style::default().fg(t::TEXT)
+                    },
+                ),
+            ]))
+        })
+        .collect();
+    render_list_at(f, inner, items, menu.cursor, 0);
+    Some(OverlayZone {
+        kind: OverlayKind::ContextMenu,
+        rect,
+        rows: Some(RowZone {
+            area: inner,
+            first_row: 0,
+            len: actions.len(),
+        }),
+    })
+}
+
 
 // ── 播放页 ──────────────────────────────────────────────────────────────
 
@@ -1386,7 +1456,7 @@ fn fmt_date(unix_secs: i64) -> String {
 
 fn draw_help(f: &mut Frame, area: Rect) -> Option<OverlayZone> {
     let w = 64.min(area.width.saturating_sub(4));
-    let h = 19.min(area.height.saturating_sub(2));
+    let h = 21.min(area.height.saturating_sub(2));
     let rect = Rect {
         x: area.x + (area.width - w) / 2,
         y: area.y + (area.height - h) / 2,
@@ -1395,10 +1465,11 @@ fn draw_help(f: &mut Frame, area: Rect) -> Option<OverlayZone> {
     };
     f.render_widget(Clear, rect);
 
-    let rows: [(&str, &str, &str, &str); 11] = [
+    let rows: [(&str, &str, &str, &str); 12] = [
         ("j / k", "上下移动", "/", "搜索三平台"),
         ("Tab", "切歌单/分P焦点", "a", "选歌单加入"),
         ("⇧Tab", "上一个歌单", "A", "整个视频选歌单加入"),
+        ("d / D", "删歌 / 删歌单(二确认)", "右键", "上下文菜单"),
         ("Enter", "播放选中", "K / J", "歌单内调序"),
         ("空格", "暂停 / 继续", "Q", "播放队列浮层"),
         ("n / N", "下一首 / 上一首", "p", "分 P 面板"),
@@ -1653,6 +1724,8 @@ mod tests {
             marquee_epoch: Instant::now(),
             mouse: None,
             name_hovered: false,
+            context_menu: None,
+            confirm_delete_playlist: None,
             logo_ascii: false,
             show_queue: false,
             show_login: false,

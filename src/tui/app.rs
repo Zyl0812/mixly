@@ -84,6 +84,66 @@ pub enum OverlayKind {
     AddPicker,
     Help,
     Login,
+    /// 右键上下文菜单（歌曲行/歌单标签）
+    ContextMenu,
+}
+
+/// 右键菜单作用的目标。行号在菜单打开时就记下；菜单存活期间列表数据不动
+/// （菜单打开时导航键被吞掉），所以用下标是安全的。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MenuTarget {
+    /// 歌单视图第 i 行
+    PlaylistSong(usize),
+    /// 搜索结果第 i 行
+    SearchSong(usize),
+    /// 歌单标签第 i 个
+    PlaylistTab(usize),
+}
+
+/// 右键菜单动作。标签集中在这里，渲染和执行用同一份，不会跑偏。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MenuAction {
+    Play,
+    RemoveFromPlaylist,
+    MoveUp,
+    MoveDown,
+    AddToPlaylist,
+    DeletePlaylist,
+}
+
+impl MenuAction {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Play => "播放",
+            Self::RemoveFromPlaylist => "从歌单删除",
+            Self::MoveUp => "上移一位",
+            Self::MoveDown => "下移一位",
+            Self::AddToPlaylist => "加入歌单…",
+            Self::DeletePlaylist => "删除歌单",
+        }
+    }
+}
+
+/// 目标决定菜单内容：歌单里的歌能删能调序，搜索结果只能播放/入单，标签只删整单。
+pub fn menu_actions(target: MenuTarget) -> Vec<MenuAction> {
+    match target {
+        MenuTarget::PlaylistSong(_) => vec![
+            MenuAction::Play,
+            MenuAction::RemoveFromPlaylist,
+            MenuAction::MoveUp,
+            MenuAction::MoveDown,
+        ],
+        MenuTarget::SearchSong(_) => vec![MenuAction::Play, MenuAction::AddToPlaylist],
+        MenuTarget::PlaylistTab(_) => vec![MenuAction::DeletePlaylist],
+    }
+}
+
+/// 打开中的右键菜单：目标 + 弹出锚点（屏幕坐标）+ 高亮项。
+#[derive(Debug, Clone, Copy)]
+pub struct ContextMenu {
+    pub target: MenuTarget,
+    pub anchor: (u16, u16),
+    pub cursor: usize,
 }
 
 /// 打开中的浮层：整体矩形（点外部关闭）+ 可选的行列表区
@@ -143,6 +203,10 @@ pub struct App {
     pub mouse: Option<(u16, u16)>,
     /// 播放页鼠标是否正悬停在歌名上（渲染时每帧根据 hits.song_name 重算）
     pub name_hovered: bool,
+    /// 右键菜单：Some = 打开中（持焦点，j/k 选择，Enter 执行，Esc/点外部关闭）
+    pub context_menu: Option<ContextMenu>,
+    /// D 删歌单的二次确认：第一次按记下 (歌单 id, 时刻)，3 秒内再按才真正删除
+    pub confirm_delete_playlist: Option<(String, Instant)>,
     /// b 切换：播放页封面用纯 ASCII 渲染（块字符错位时的回退），默认 Unicode
     pub logo_ascii: bool,
     /// Q 切换：播放队列浮层（方案 C 把常驻队列列换成了按需浮层）
@@ -227,6 +291,8 @@ pub async fn run_tui(deps: TuiDeps) -> Result<()> {
         marquee_epoch: Instant::now(),
         mouse: None,
         name_hovered: false,
+        context_menu: None,
+        confirm_delete_playlist: None,
         logo_ascii: false,
         show_queue: false,
         show_login: false,
@@ -375,12 +441,43 @@ async fn run_loop(
             continue;
         }
 
+        // 右键菜单打开即持焦点：j/k 选择，Enter 执行，Esc 关闭；鼠标照旧走命中分发。
+        if app.context_menu.is_some() {
+            let menu_len = menu_actions_len(app);
+            match ev {
+                AppEvent::Quit => break,
+                AppEvent::Escape => app.context_menu = None,
+                AppEvent::Up => {
+                    if let Some(m) = app.context_menu.as_mut() {
+                        m.cursor = m.cursor.saturating_sub(1);
+                    }
+                }
+                AppEvent::Down => {
+                    if let Some(m) = app.context_menu.as_mut() {
+                        if m.cursor + 1 < menu_len {
+                            m.cursor += 1;
+                        }
+                    }
+                }
+                AppEvent::Enter => run_menu_action(app, deps).await,
+                AppEvent::MouseDown { x, y } => handle_mouse_down(app, deps, x, y).await,
+                AppEvent::MouseRightDown { x, y } => handle_right_down(app, x, y),
+                AppEvent::MouseWheel { x, y, lines } => handle_wheel(app, x, y, lines),
+                _ => {}
+            }
+            if let Some(err) = app.error.take() {
+                app.status_message = err;
+            }
+            continue;
+        }
+
         // 帮助浮层打开时吞掉导航键，只留关闭与退出。
         if app.show_help {
             match ev {
                 AppEvent::Quit => break,
                 AppEvent::Escape | AppEvent::ToggleHelp => app.show_help = false,
                 AppEvent::MouseDown { x, y } => handle_mouse_down(app, deps, x, y).await,
+                AppEvent::MouseRightDown { x, y } => handle_right_down(app, x, y),
                 _ => {}
             }
             continue;
@@ -406,6 +503,7 @@ async fn run_loop(
                 }
                 AppEvent::Enter => confirm_add_picker(app, deps),
                 AppEvent::MouseDown { x, y } => handle_mouse_down(app, deps, x, y).await,
+                AppEvent::MouseRightDown { x, y } => handle_right_down(app, x, y),
                 AppEvent::MouseWheel { x, y, lines } => handle_wheel(app, x, y, lines),
                 _ => {}
             }
@@ -421,6 +519,7 @@ async fn run_loop(
                 AppEvent::Quit => break,
                 AppEvent::Escape | AppEvent::ToggleLogin => app.show_login = false,
                 AppEvent::MouseDown { x, y } => handle_mouse_down(app, deps, x, y).await,
+                AppEvent::MouseRightDown { x, y } => handle_right_down(app, x, y),
                 _ => {}
             }
             continue;
@@ -609,6 +708,7 @@ async fn run_loop(
                 // 只记位置：悬浮判定在渲染时做（命中区是渲染产物）
                 app.mouse = Some((x, y));
             }
+            AppEvent::MouseRightDown { x, y } => handle_right_down(app, x, y),
             AppEvent::MouseDown { x, y } => {
                 app.mouse = Some((x, y));
                 handle_mouse_down(app, deps, x, y).await;
@@ -635,6 +735,8 @@ async fn run_loop(
                 app.queue.cycle_mode();
                 app.status_message = format!("模式: {}", app.queue.mode.label());
             }
+            AppEvent::DeleteSong => delete_selected_song(app, deps),
+            AppEvent::DeletePlaylist => delete_current_playlist(app, deps),
             AppEvent::MoveSongUp => {
                 if let Err(e) = move_selected_song(app, deps, -1) {
                     app.error = Some(e.to_string());
@@ -845,6 +947,180 @@ const DRAG_SEEK_INTERVAL: Duration = Duration::from_millis(150);
 /// 鼠标左键分发。顺序：浮层（最顶层优先；有浮层但没点中任何一个 = 点外部，
 /// 关闭最顶层浮层，点击不穿透）→ ▶/⏸ → 音量格 → 进度条（按下即 seek 并进拖拽态）
 /// → 歌单标签 → 主列表（单击选中、双击播放）。
+/// d：删除当前歌单里选中的歌。搜索态无效（删搜索结果没有意义）。
+/// 光标跟随：删掉最后一行就上移一位；播放队列是独立快照，不受影响。
+fn delete_selected_song(app: &mut App, deps: &TuiDeps) {
+    if app.focus != FocusPane::Songs {
+        app.status_message = "搜索结果不能删除，Esc 返回歌单后再按 d".into();
+        return;
+    }
+    let Some(pl) = app.playlists.get(app.playlist_cursor) else {
+        app.status_message = "没有选中的歌单".into();
+        return;
+    };
+    let idx = app.song_cursor;
+    let Some(song) = pl.songs.get(idx) else {
+        return;
+    };
+    let name = song.name.clone();
+    let pl_id = pl.id.clone();
+    match deps.store.remove_at(&pl_id, idx) {
+        Ok(_) => {
+            app.playlists = deps.store.list().unwrap_or_default();
+            let len = app
+                .playlists
+                .get(app.playlist_cursor)
+                .map(|p| p.songs.len())
+                .unwrap_or(0);
+            if app.song_cursor >= len {
+                app.song_cursor = len.saturating_sub(1);
+            }
+            app.status_message = format!("已删除 {name}");
+        }
+        Err(e) => app.error = Some(format!("删除失败: {e}")),
+    }
+}
+
+/// 二次确认的有效窗口：第一次按 D 后 3 秒内再按才生效。
+const CONFIRM_DELETE_MS: u128 = 3000;
+
+/// D：删除当前歌单。第一次按只是 arm（状态栏提示），3 秒内再按一次才真正删除。
+/// 右键菜单的「删除歌单」也走这里，所以菜单选一次同样只是 arm。
+fn delete_current_playlist(app: &mut App, deps: &TuiDeps) {
+    let Some(pl) = app.playlists.get(app.playlist_cursor) else {
+        app.status_message = "没有选中的歌单".into();
+        return;
+    };
+    let armed = app
+        .confirm_delete_playlist
+        .as_ref()
+        .map(|(id, at)| *id == pl.id && at.elapsed().as_millis() <= CONFIRM_DELETE_MS)
+        .unwrap_or(false);
+    if !armed {
+        app.confirm_delete_playlist = Some((pl.id.clone(), Instant::now()));
+        app.status_message =
+            format!("再按一次 D 确认删除歌单「{}」（{} 首）", pl.name, pl.songs.len());
+        return;
+    }
+    app.confirm_delete_playlist = None;
+    let name = pl.name.clone();
+    let id = pl.id.clone();
+    match deps.store.delete(&id) {
+        Ok(()) => {
+            app.playlists = deps.store.list().unwrap_or_default();
+            app.playlist_cursor = app
+                .playlist_cursor
+                .min(app.playlists.len().saturating_sub(1));
+            app.song_cursor = 0;
+            app.status_message = format!("已删除歌单「{name}」");
+        }
+        Err(e) => app.error = Some(format!("删除歌单失败: {e}")),
+    }
+}
+
+/// 鼠标右键：有浮层时当「关闭最顶层浮层」用；否则按落点弹上下文菜单
+///（歌单标签 → 删歌单；歌曲行 → 播放/删除/调序，搜索行 → 播放/加入歌单）。
+/// 右键落在歌曲行上同时把光标带过去，菜单操作的就是看到的那一行。
+fn handle_right_down(app: &mut App, x: u16, y: u16) {
+    app.mouse = Some((x, y));
+    if let Some(top) = app.hits.overlays.last().copied() {
+        close_overlay(app, top.kind);
+        return;
+    }
+    let tab = app
+        .hits
+        .playlist_tabs
+        .iter()
+        .copied()
+        .find(|(rect, _)| point_in_rect(*rect, x, y));
+    if let Some((_, idx)) = tab {
+        select_playlist(app, idx);
+        app.context_menu = Some(ContextMenu {
+            target: MenuTarget::PlaylistTab(idx),
+            anchor: (x, y),
+            cursor: 0,
+        });
+        return;
+    }
+    if let Some(zone) = app.hits.song_rows {
+        if let Some(idx) = zone.index_at(x, y) {
+            let searching = app.focus == FocusPane::Search && !app.search_results.is_empty();
+            let target = if searching {
+                app.search_cursor = idx;
+                MenuTarget::SearchSong(idx)
+            } else {
+                app.song_cursor = idx;
+                MenuTarget::PlaylistSong(idx)
+            };
+            app.context_menu = Some(ContextMenu {
+                target,
+                anchor: (x, y),
+                cursor: 0,
+            });
+        }
+    }
+}
+
+/// 当前菜单的项数（菜单关闭时为 0）。
+fn menu_actions_len(app: &App) -> usize {
+    app.context_menu
+        .map(|m| menu_actions(m.target).len())
+        .unwrap_or(0)
+}
+
+/// 执行右键菜单动作（Enter 与单击菜单项共用）：取走菜单（= 关闭）再分发。
+async fn run_menu_action(app: &mut App, deps: &TuiDeps) {
+    let Some(menu) = app.context_menu.take() else {
+        return;
+    };
+    let Some(action) = menu_actions(menu.target).get(menu.cursor).copied() else {
+        return;
+    };
+    match (menu.target, action) {
+        (MenuTarget::PlaylistSong(i), MenuAction::Play) => {
+            app.focus = FocusPane::Songs;
+            app.song_cursor = i;
+            play_selected(app, deps).await;
+        }
+        (MenuTarget::SearchSong(i), MenuAction::Play) => {
+            app.focus = FocusPane::Search;
+            app.search_cursor = i;
+            play_selected(app, deps).await;
+        }
+        (MenuTarget::PlaylistSong(i), MenuAction::RemoveFromPlaylist) => {
+            app.focus = FocusPane::Songs;
+            app.song_cursor = i;
+            delete_selected_song(app, deps);
+        }
+        (MenuTarget::PlaylistSong(i), MenuAction::MoveUp) => {
+            app.focus = FocusPane::Songs;
+            app.song_cursor = i;
+            if let Err(e) = move_selected_song(app, deps, -1) {
+                app.error = Some(e.to_string());
+            }
+        }
+        (MenuTarget::PlaylistSong(i), MenuAction::MoveDown) => {
+            app.focus = FocusPane::Songs;
+            app.song_cursor = i;
+            if let Err(e) = move_selected_song(app, deps, 1) {
+                app.error = Some(e.to_string());
+            }
+        }
+        (MenuTarget::SearchSong(i), MenuAction::AddToPlaylist) => {
+            if let Some(song) = app.search_results.get(i).cloned() {
+                open_add_picker(app, vec![song]);
+            }
+        }
+        (MenuTarget::PlaylistTab(i), MenuAction::DeletePlaylist) => {
+            select_playlist(app, i);
+            // 和 D 键同一套二次确认：菜单选一次只是 arm，再按 D 确认
+            delete_current_playlist(app, deps);
+        }
+        // 菜单内容由 menu_actions 按目标生成，正常不会落到这
+        _ => {}
+    }
+}
+
 async fn handle_mouse_down(app: &mut App, deps: &TuiDeps, x: u16, y: u16) {
     let now = Instant::now();
     let double = app
@@ -931,6 +1207,13 @@ async fn handle_overlay_click(
                 confirm_add_picker(app, deps);
             }
         }
+        // 菜单项单击即执行（不像分 P/歌单选择要双击确认）
+        OverlayKind::ContextMenu => {
+            if let Some(m) = app.context_menu.as_mut() {
+                m.cursor = idx;
+            }
+            run_menu_action(app, deps).await;
+        }
         // 队列/帮助/登录浮层没有可点行
         OverlayKind::Queue | OverlayKind::Help | OverlayKind::Login => {}
     }
@@ -947,6 +1230,7 @@ fn close_overlay(app: &mut App, kind: OverlayKind) {
         }
         OverlayKind::Help => app.show_help = false,
         OverlayKind::Login => app.show_login = false,
+        OverlayKind::ContextMenu => app.context_menu = None,
     }
 }
 
@@ -968,6 +1252,12 @@ fn handle_wheel(app: &mut App, x: u16, y: u16, lines: i32) {
             }
             OverlayKind::AddPicker => {
                 app.add_picker_cursor = clamp_move(app.add_picker_cursor, lines, app.playlists.len());
+            }
+            OverlayKind::ContextMenu => {
+                let len = menu_actions_len(app);
+                if let Some(m) = app.context_menu.as_mut() {
+                    m.cursor = clamp_move(m.cursor, lines, len);
+                }
             }
             OverlayKind::Queue | OverlayKind::Help | OverlayKind::Login => {}
         }

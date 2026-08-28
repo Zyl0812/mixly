@@ -34,7 +34,7 @@
 
 **和 Claude Code 说：**
 
-> 安装 Mixly 和状态栏：https://github.com/Zyl0812/mixly
+> 安装 Mixly 和状态栏：<https://github.com/Zyl0812/mixly>
 
 它会读本 README 和 [`install.ps1`](install.ps1)，跑安装脚本、装插件、配状态栏，最后提示你 `/reload-plugins`。步骤幂等，重复执行没问题。
 
@@ -165,7 +165,7 @@ mixly tui
 ```
 
 | 按键 | 操作 |
-|---|---|
+| --- | --- |
 | `j` / `k` | 上下移动 |
 | `Enter` | 播放选中项 |
 | `Space` | 暂停 / 继续 |
@@ -173,6 +173,9 @@ mixly tui
 | `/` | 搜索 |
 | `a` | 选歌单加入（弹出歌单选择，Enter 确认） |
 | `p` | B站分 P 面板（打开即持焦点，Enter 播选中 P，`a` 加单 P，`A` 加整个视频，Tab 返回主列表） |
+| `d` | 删除歌单中选中的歌（搜索态无效） |
+| `D` | 删除当前歌单（3 秒内再按一次确认） |
+| 右键 | 上下文菜单：歌曲行=播放/删除/调序，歌单标签=删歌单，搜索行=播放/加入歌单 |
 | `+` / `-` | 音量 |
 | `h` / `l` | 快退 / 快进 5 秒 |
 | `m` | 切换播放模式 |
@@ -206,7 +209,7 @@ skill 里写清了规矩，所以 agent 不会瞎搞：
 配置目录（由 `directories` crate 决定）：
 
 | 系统 | 路径 |
-|---|---|
+| --- | --- |
 | Windows | `%APPDATA%\mixly\` |
 | Linux | `~/.config/mixly/` |
 | macOS | `~/Library/Application Support/mixly/` |

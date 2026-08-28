@@ -25,6 +25,10 @@ pub enum AppEvent {
     MoveSongUp,
     /// 当前歌单内：选中曲下移一位
     MoveSongDown,
+    /// d：删除当前歌单里选中的歌（搜索态无效）
+    DeleteSong,
+    /// D：删除当前歌单（二次确认）
+    DeletePlaylist,
     VolumeUp,
     VolumeDown,
     SeekForward,
@@ -33,6 +37,8 @@ pub enum AppEvent {
     /// 鼠标移动（无按键）。播放页歌名悬浮跑马灯靠它跟踪位置。
     MouseMove { x: u16, y: u16 },
     MouseDown { x: u16, y: u16 },
+    /// 鼠标右键按下：按落点弹出上下文菜单（歌曲行/歌单标签）
+    MouseRightDown { x: u16, y: u16 },
     /// 鼠标左键拖拽（按住移动）。用于进度条拖拽 seek。
     MouseDrag { x: u16, y: u16 },
     /// 鼠标左键释放。拖拽 seek 的落锤点。
@@ -74,12 +80,15 @@ pub fn poll_event(timeout: Duration, search_mode: bool) -> std::io::Result<Optio
                 map_key_normal(key)
             }))
         }
-        // 纯移动要跟踪（歌名悬浮跑马灯）；右键等其余事件直接丢弃
+        // 纯移动要跟踪（歌名悬浮跑马灯），右键弹菜单；其余鼠标事件直接丢弃
         Event::Mouse(mouse) => {
             let (x, y) = (mouse.column, mouse.row);
             match mouse.kind {
                 MouseEventKind::Moved => Ok(Some(AppEvent::MouseMove { x, y })),
                 MouseEventKind::Down(MouseButton::Left) => Ok(Some(AppEvent::MouseDown { x, y })),
+                MouseEventKind::Down(MouseButton::Right) => {
+                    Ok(Some(AppEvent::MouseRightDown { x, y }))
+                }
                 MouseEventKind::Drag(MouseButton::Left) => Ok(Some(AppEvent::MouseDrag { x, y })),
                 MouseEventKind::Up(MouseButton::Left) => Ok(Some(AppEvent::MouseUp { x, y })),
                 MouseEventKind::ScrollDown => Ok(Some(AppEvent::MouseWheel { x, y, lines: 3 })),
@@ -123,6 +132,8 @@ fn map_key_normal(key: KeyEvent) -> AppEvent {
         KeyCode::Char('k') | KeyCode::Up => AppEvent::Up,
         KeyCode::Char('J') => AppEvent::MoveSongDown,
         KeyCode::Char('K') => AppEvent::MoveSongUp,
+        KeyCode::Char('d') => AppEvent::DeleteSong,
+        KeyCode::Char('D') => AppEvent::DeletePlaylist,
         KeyCode::Enter => AppEvent::Enter,
         KeyCode::Char(' ') => AppEvent::Space,
         KeyCode::Char('n') => AppEvent::Next,
@@ -167,6 +178,8 @@ mod tests {
         assert_eq!(map_key_normal(key('p')), AppEvent::ToggleParts);
         assert_eq!(map_key_normal(key('N')), AppEvent::Prev);
         assert_eq!(map_key_normal(key('A')), AppEvent::AddAll);
+        assert_eq!(map_key_normal(key('d')), AppEvent::DeleteSong);
+        assert_eq!(map_key_normal(key('D')), AppEvent::DeletePlaylist);
     }
 
     /// 方案 C：Tab 从「切焦点」改成「切歌单」，⇧Tab 反向。
