@@ -259,6 +259,14 @@ pub enum PlayMode {
 }
 
 impl PlayMode {
+    /// 全部模式（右键菜单列出用），顺序与 next() 循环一致
+    pub const ALL: [PlayMode; 4] = [
+        Self::Sequential,
+        Self::LoopAll,
+        Self::LoopOne,
+        Self::Shuffle,
+    ];
+
     pub fn next(self) -> Self {
         match self {
             Self::Sequential => Self::LoopAll,

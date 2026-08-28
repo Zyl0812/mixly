@@ -27,7 +27,7 @@ use ratatui::Frame;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::app::{
-    menu_actions, App, FocusPane, InputMode, OverlayKind, OverlayZone, RowZone, ViewMode,
+    menu_actions, App, FocusPane, InputMode, MenuAction, OverlayKind, OverlayZone, RowZone, ViewMode,
 };
 use super::logo;
 use super::theme as t;
@@ -61,6 +61,8 @@ struct ViewHits {
     pause: Option<Rect>,
     volume_cells: Rect,
     name: Option<Rect>,
+    /// 「模式」标签（列表页播放条 / 播放页音量行各有一个）
+    mode: Option<Rect>,
 }
 
 pub fn draw(f: &mut Frame, app: &mut App) {
@@ -113,6 +115,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
 
     app.hits.progress_bar = view_hits.map(|vh| vh.progress);
     app.hits.song_name = view_hits.and_then(|vh| vh.name);
+    app.hits.mode_label = view_hits.and_then(|vh| vh.mode);
     app.hits.pause_button = view_hits.and_then(|vh| vh.pause);
     app.hits.volume_cells = view_hits.map(|vh| vh.volume_cells);
     app.hits.playlist_tabs = list_zones.tabs;
@@ -885,12 +888,18 @@ fn draw_context_menu(f: &mut Frame, area: Rect, app: &App) -> Option<OverlayZone
     if actions.is_empty() {
         return None;
     }
-    // 宽 = 最长标签 + 「 ▶ 」前缀 3 格 + 右侧留白 2 格
-    let label_w = actions
+    // 当前播放模式打 ✓；标签先定稿再量宽，宽度不含「 ▶ 」前缀 3 格，右侧留白 2 格
+    let labels: Vec<String> = actions
         .iter()
-        .map(|a| str_width(a.label()))
-        .max()
-        .unwrap_or(0);
+        .map(|a| {
+            let mut s = a.label().to_string();
+            if matches!(a, MenuAction::SetMode(m) if *m == app.queue.mode) {
+                s.push_str(" ✓");
+            }
+            s
+        })
+        .collect();
+    let label_w = labels.iter().map(|s| str_width(s)).max().unwrap_or(0);
     let w = (label_w + 5) as u16;
     let h = actions.len() as u16 + 2;
     if area.width < w + 2 || area.height < h + 2 {
@@ -913,7 +922,7 @@ fn draw_context_menu(f: &mut Frame, area: Rect, app: &App) -> Option<OverlayZone
     let items: Vec<ListItem> = actions
         .iter()
         .enumerate()
-        .map(|(i, a)| {
+        .map(|(i, _)| {
             let selected = i == menu.cursor;
             ListItem::new(Line::from(vec![
                 Span::styled(
@@ -921,7 +930,7 @@ fn draw_context_menu(f: &mut Frame, area: Rect, app: &App) -> Option<OverlayZone
                     if selected { t::accent() } else { t::faint() },
                 ),
                 Span::styled(
-                    a.label().to_string(),
+                    labels[i].clone(),
                     if selected {
                         t::bold_accent()
                     } else {
@@ -1008,6 +1017,13 @@ fn draw_play_body(f: &mut Frame, area: Rect, app: &App, phase: usize) -> ViewHit
             width: (inner as u16).min(cols[2].width.saturating_sub(2)),
             height: 1,
         }),
+        // 模式标签与音量格同行
+        mode: Some(Rect {
+            x: cols[2].x + zones.mode_col as u16,
+            y: cols[2].y + zones.vol_line as u16,
+            width: str_width(&format!("模式 {}", app.queue.mode.label())) as u16,
+            height: 1,
+        }),
     }
 }
 
@@ -1032,6 +1048,8 @@ struct PlayPageZones {
     bar_w: usize,
     vol_line: usize,
     vol_col: usize,
+    /// 「模式」标签在音量行里的起始列（行内偏移）
+    mode_col: usize,
 }
 
 /// 右栏的行：歌名 / 歌手 / 专辑 / 进度 / 音量 / 歌词，整块垂直居中。
@@ -1112,6 +1130,8 @@ fn now_playing_lines(
     let prog_line = lines.len();
     lines.push(Line::from(prog));
     let (vol_spans, vol_cells_col) = volume_spans(app.snap.volume);
+    // 模式标签在音量行里的起点：2 格缩进 + 音量部分总宽 + 6 格间隔
+    let mode_col = 2 + vol_spans.iter().map(|s| s.width()).sum::<usize>() + 6;
     let mut vol = vec![Span::raw("  ")];
     vol.extend(vol_spans);
     vol.push(Span::styled(
@@ -1151,6 +1171,7 @@ fn now_playing_lines(
             bar_w,
             vol_line: pad + vol_line,
             vol_col: 2 + vol_cells_col,
+            mode_col,
         },
     )
 }
@@ -1248,6 +1269,9 @@ fn draw_player(f: &mut Frame, area: Rect, app: &App) -> ViewHits {
         + spans.iter().map(|s| s.width()).sum::<usize>() as u16
         + vol_cells_col as u16;
     spans.extend(vol);
+    // 模式标签起点 = 已排 span 的实际宽度（点击循环切换 / 右键弹模式菜单）
+    let mode_x = rows[1].x + spans.iter().map(|s| s.width()).sum::<usize>() as u16;
+    let mode_w = str_width(&mode) as u16;
     spans.push(Span::styled(mode, t::dim()));
     f.render_widget(
         Paragraph::new(Line::from(spans)).style(t::player_strip()),
@@ -1273,6 +1297,12 @@ fn draw_player(f: &mut Frame, area: Rect, app: &App) -> ViewHits {
             height: 1,
         },
         name: None,
+        mode: Some(Rect {
+            x: mode_x,
+            y: rows[1].y,
+            width: mode_w,
+            height: 1,
+        }),
     }
 }
 
@@ -1473,7 +1503,7 @@ fn draw_help(f: &mut Frame, area: Rect) -> Option<OverlayZone> {
         ("Enter", "播放选中", "K / J", "歌单内调序"),
         ("空格", "暂停 / 继续", "Q", "播放队列浮层"),
         ("n / N", "下一首 / 上一首", "p", "分 P 面板"),
-        ("h / l", "进度 ±5s（可拖进度条）", "m", "循环模式"),
+        ("h / l", "进度 ±5s（可拖进度条）", "m", "循环模式（可点/右键选）"),
         ("+ / -", "音量 ±5（可点音量格）", "v", "列表 / 播放页"),
         ("b", "封面 Unicode/ASCII", "L", "登录状态"),
         ("单击", "选中歌曲/分P/标签", "滚轮", "滚动列表"),

@@ -98,6 +98,8 @@ pub enum MenuTarget {
     SearchSong(usize),
     /// 歌单标签第 i 个
     PlaylistTab(usize),
+    /// 「模式」标签：列出全部播放模式
+    PlayMode,
 }
 
 /// 右键菜单动作。标签集中在这里，渲染和执行用同一份，不会跑偏。
@@ -109,6 +111,8 @@ pub enum MenuAction {
     MoveDown,
     AddToPlaylist,
     DeletePlaylist,
+    /// 直接把播放模式设为指定值（右键「模式」菜单）
+    SetMode(PlayMode),
 }
 
 impl MenuAction {
@@ -120,11 +124,13 @@ impl MenuAction {
             Self::MoveDown => "下移一位",
             Self::AddToPlaylist => "加入歌单…",
             Self::DeletePlaylist => "删除歌单",
+            Self::SetMode(m) => m.label(),
         }
     }
 }
 
-/// 目标决定菜单内容：歌单里的歌能删能调序，搜索结果只能播放/入单，标签只删整单。
+/// 目标决定菜单内容：歌单里的歌能删能调序，搜索结果只能播放/入单，标签只删整单，
+/// 「模式」标签列出全部播放模式（PlayMode 有运行期值，所以返回 Vec）。
 pub fn menu_actions(target: MenuTarget) -> Vec<MenuAction> {
     match target {
         MenuTarget::PlaylistSong(_) => vec![
@@ -135,6 +141,7 @@ pub fn menu_actions(target: MenuTarget) -> Vec<MenuAction> {
         ],
         MenuTarget::SearchSong(_) => vec![MenuAction::Play, MenuAction::AddToPlaylist],
         MenuTarget::PlaylistTab(_) => vec![MenuAction::DeletePlaylist],
+        MenuTarget::PlayMode => PlayMode::ALL.into_iter().map(MenuAction::SetMode).collect(),
     }
 }
 
@@ -162,6 +169,8 @@ pub struct HitZones {
     pub progress_bar: Option<Rect>,
     /// 播放页歌名行：悬浮触发跑马灯（仅播放页）
     pub song_name: Option<Rect>,
+    /// 「模式」标签：左键循环切换（同 m），右键弹出模式菜单
+    pub mode_label: Option<Rect>,
     /// ▶/⏸ 按钮：点击暂停/继续（仅列表页播放条）
     pub pause_button: Option<Rect>,
     /// 音量格：点击调音量
@@ -1027,6 +1036,21 @@ fn handle_right_down(app: &mut App, x: u16, y: u16) {
         close_overlay(app, top.kind);
         return;
     }
+    if let Some(r) = app.hits.mode_label {
+        if point_in_rect(r, x, y) {
+            // 高亮停在当前模式上，打开就能看到所处档位
+            let cursor = PlayMode::ALL
+                .iter()
+                .position(|m| *m == app.queue.mode)
+                .unwrap_or(0);
+            app.context_menu = Some(ContextMenu {
+                target: MenuTarget::PlayMode,
+                anchor: (x, y),
+                cursor,
+            });
+            return;
+        }
+    }
     let tab = app
         .hits
         .playlist_tabs
@@ -1116,6 +1140,10 @@ async fn run_menu_action(app: &mut App, deps: &TuiDeps) {
             // 和 D 键同一套二次确认：菜单选一次只是 arm，再按 D 确认
             delete_current_playlist(app, deps);
         }
+        (MenuTarget::PlayMode, MenuAction::SetMode(m)) => {
+            app.queue.set_mode(m);
+            app.status_message = format!("模式: {}", m.label());
+        }
         // 菜单内容由 menu_actions 按目标生成，正常不会落到这
         _ => {}
     }
@@ -1156,6 +1184,13 @@ async fn handle_mouse_down(app: &mut App, deps: &TuiDeps, x: u16, y: u16) {
     if let Some(cells) = app.hits.volume_cells {
         if let Some(vol) = click_volume(cells, x, y) {
             set_volume_from_click(app, deps, vol).await;
+            return;
+        }
+    }
+    if let Some(r) = app.hits.mode_label {
+        if point_in_rect(r, x, y) {
+            app.queue.cycle_mode();
+            app.status_message = format!("模式: {}", app.queue.mode.label());
             return;
         }
     }
