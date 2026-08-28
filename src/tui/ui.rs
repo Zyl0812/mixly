@@ -27,7 +27,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use super::app::{App, FocusPane, InputMode, ViewMode};
 use super::logo;
 use super::theme as t;
-use crate::models::{LoginState, Song};
+use crate::models::{LoginState, Platform, Song};
 
 /// 平台标签列宽：最宽的「网易云」是 6 格，加左右各一格留白 = 8，再留 1 格列间距。
 const TAG_W: usize = 9;
@@ -409,7 +409,12 @@ fn song_row(i: usize, s: &Song, cols: &Cols, selected: bool, playing: bool) -> L
 /// Q 呼出的播放队列浮层（方案 C 把常驻队列列换成了按需浮层）。
 fn draw_queue_overlay(f: &mut Frame, area: Rect, app: &App) {
     let w = QUEUE_W.min(area.width.saturating_sub(4));
-    let h = ((app.queue.len() as u16) + 5).min(area.height.saturating_sub(4));
+    // 先按树形规则生成可见行（分 P 组折叠），高度按可见行数算
+    let list_w = w.saturating_sub(4);
+    let cur = app.queue.index;
+    let lines = build_queue_lines(&app.queue.songs, cur, list_w);
+    let cur_row = lines.iter().position(|(_, is_cur)| *is_cur).unwrap_or(0);
+    let h = ((lines.len() as u16) + 5).min(area.height.saturating_sub(4));
     if w < 20 || h < 6 {
         return;
     }
@@ -432,42 +437,10 @@ fn draw_queue_overlay(f: &mut Frame, area: Rect, app: &App) {
     f.render_widget(block, rect);
 
     let rows = Layout::vertical([Constraint::Min(1), Constraint::Length(2)]).split(inner);
-    let cur = app.queue.index;
     let view_h = rows[0].height as usize;
-    let start = window_start(cur, app.queue.len(), view_h);
-    let items: Vec<ListItem> = app
-        .queue
-        .songs
-        .iter()
-        .enumerate()
-        .map(|(i, s)| {
-            let playing = i == cur;
-            let width = rows[0].width;
-            ListItem::new(spread(
-                vec![
-                    Span::styled(
-                        if playing {
-                            " ▶ ".to_string()
-                        } else {
-                            format!("{:>2} ", i + 1)
-                        },
-                        if playing { t::accent() } else { t::faint() },
-                    ),
-                    Span::styled(
-                        trunc(&s.name, width.saturating_sub(11) as usize),
-                        if playing {
-                            t::bold_accent()
-                        } else {
-                            Style::default().fg(t::TEXT)
-                        },
-                    ),
-                ],
-                vec![Span::styled(fmt_ms(s.duration_ms), t::faint())],
-                width,
-            ))
-        })
-        .collect();
-    render_list_at(f, rows[0], items, cur, start);
+    let start = window_start(cur_row, lines.len(), view_h);
+    let items: Vec<ListItem> = lines.into_iter().map(|(l, _)| ListItem::new(l)).collect();
+    render_list_at(f, rows[0], items, cur_row, start);
 
     let lyric = app
         .lyrics
@@ -487,6 +460,172 @@ fn draw_queue_overlay(f: &mut Frame, area: Rect, app: &App) {
         ]),
         rows[1],
     );
+}
+
+/// 把队列拍成可见行：同 bvid 的连续分 P 收成树（父标题 + ├───/└─── 子行）。
+/// 含当前曲的分 P 组展开窗口：前 1 P + 当前 P + 后 3 P，其余只留父行。
+/// 返回 (行, 是否当前播放行)。
+fn build_queue_lines(songs: &[Song], cur: usize, width: u16) -> Vec<(Line<'static>, bool)> {
+    let mut out: Vec<(Line<'static>, bool)> = Vec::new();
+    let mut i = 0usize;
+    while i < songs.len() {
+        let bvid = bilibili_bvid(&songs[i]);
+        match bvid {
+            Some(b) => {
+                let start = i;
+                while i < songs.len() && bilibili_bvid(&songs[i]).as_deref() == Some(b.as_str()) {
+                    i += 1;
+                }
+                let end = i;
+                if end - start <= 1 {
+                    // 单条 B 站视频不折叠，按普通行
+                    out.push(normal_queue_row(start, &songs[start], cur, width));
+                    continue;
+                }
+                let (title, _) = split_part_name(&songs[start].name);
+                let active = (start..end).contains(&cur);
+                out.push((
+                    Line::from(vec![
+                        Span::styled(
+                            if active { " ▶ " } else { "   " }.to_string(),
+                            if active { t::accent() } else { t::faint() },
+                        ),
+                        Span::styled(
+                            trunc(&title, width.saturating_sub(4) as usize),
+                            if active {
+                                t::bold_accent()
+                            } else {
+                                Style::default().fg(t::TEXT)
+                            },
+                        ),
+                    ]),
+                    false,
+                ));
+                if active {
+                    let lo = cur.saturating_sub(1).max(start);
+                    let hi = (cur + 4).min(end); // 含当前，向后再 3 P
+                    if lo > start {
+                        out.push((
+                            Line::from(Span::styled(
+                                format!("      … 前 {} P", lo - start),
+                                t::faint(),
+                            )),
+                            false,
+                        ));
+                    }
+                    for j in lo..hi {
+                        out.push(part_queue_row(j, &songs[j], cur, hi == end, hi, width));
+                    }
+                    if hi < end {
+                        out.push((
+                            Line::from(Span::styled(
+                                format!("      … 后 {} P", end - hi),
+                                t::faint(),
+                            )),
+                            false,
+                        ));
+                    }
+                }
+            }
+            None => {
+                out.push(normal_queue_row(i, &songs[i], cur, width));
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+/// B 站条目取 bvid（规范 id `BV...[:pN]`）。
+fn bilibili_bvid(s: &Song) -> Option<String> {
+    if s.platform != Platform::Bilibili {
+        return None;
+    }
+    crate::api::parse_canonical_id(&s.id).map(|(b, _)| b)
+}
+
+/// 「视频标题（P2·夜曲）」→ (视频标题, Some("P2·夜曲"))；普通歌名 → (歌名, None)。
+fn split_part_name(name: &str) -> (String, Option<String>) {
+    if let Some(idx) = name.rfind("（P") {
+        if name.ends_with('）') {
+            let inner = &name[idx + '（'.len_utf8()..name.len() - '）'.len_utf8()];
+            return (name[..idx].trim().to_string(), Some(inner.to_string()));
+        }
+    }
+    (name.to_string(), None)
+}
+
+fn normal_queue_row(i: usize, s: &Song, cur: usize, width: u16) -> (Line<'static>, bool) {
+    let playing = i == cur;
+    (
+        spread(
+            vec![
+                Span::styled(
+                    if playing {
+                        " ▶ ".to_string()
+                    } else {
+                        format!("{:>2} ", i + 1)
+                    },
+                    if playing { t::accent() } else { t::faint() },
+                ),
+                Span::styled(
+                    trunc(&s.name, width.saturating_sub(11) as usize),
+                    if playing {
+                        t::bold_accent()
+                    } else {
+                        Style::default().fg(t::TEXT)
+                    },
+                ),
+            ],
+            vec![Span::styled(fmt_ms(s.duration_ms), t::faint())],
+            width,
+        ),
+        playing,
+    )
+}
+
+/// 分 P 子行：`├─── P2·夜曲` / 最后一行 `└─── …`。`group_fully_shown` 表示窗口已含组末尾。
+fn part_queue_row(
+    j: usize,
+    s: &Song,
+    cur: usize,
+    group_fully_shown: bool,
+    shown_end: usize,
+    width: u16,
+) -> (Line<'static>, bool) {
+    let playing = j == cur;
+    let (_, part) = split_part_name(&s.name);
+    let label = part.unwrap_or_else(|| s.name.clone());
+    let branch = if group_fully_shown && j + 1 == shown_end {
+        " └─── "
+    } else {
+        " ├─── "
+    };
+    (
+        spread(
+            vec![
+                Span::styled(branch.to_string(), t::faint()),
+                Span::styled(
+                    trunc(&label, width.saturating_sub(15) as usize),
+                    if playing {
+                        t::bold_accent()
+                    } else {
+                        Style::default().fg(t::TEXT)
+                    },
+                ),
+            ],
+            vec![Span::styled(
+                if playing {
+                    format!("▶ {}", fmt_ms(s.duration_ms))
+                } else {
+                    fmt_ms(s.duration_ms)
+                },
+                if playing { t::accent() } else { t::faint() },
+            )],
+            width,
+        ),
+        playing,
+    )
 }
 
 // ── B站分 P 面板（p 打开 / p 或 Esc 关闭，Tab 切焦点）────────────────────
@@ -514,7 +653,7 @@ fn draw_parts_overlay(f: &mut Frame, area: Rect, app: &App) {
     // 焦点在面板时边框用强调色，一眼看出 Tab 切没切过来
     let border_style = if app.parts_focused { t::accent() } else { t::line() };
     let footer = if app.parts_focused {
-        " Enter 播放此 P · a 加此 P · A 加全部 · Tab 返回 · p/Esc 关 "
+        " Enter 播放此 P · a 加此 P · A 加全部 · p/Esc 关 "
     } else {
         " Tab 进入面板 · p/Esc 关闭 "
     };
@@ -1370,6 +1509,66 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// 队列树：同视频分 P 折叠到父行下，含当前曲时展开 前1+当前+后3 窗口。
+    #[test]
+    fn queue_lines_collapse_bilibili_parts_into_tree() {
+        let mut songs = vec![song("普通歌", Platform::Netease)];
+        let bvid = "BV1xx411c7mD";
+        for p in 1..=10u32 {
+            songs.push(Song {
+                platform: Platform::Bilibili,
+                id: crate::api::canonical_id(bvid, p),
+                name: format!("示例合集（P{p}·第{p}讲）"),
+                artists: vec!["UP".into()],
+                album: None,
+                duration_ms: Some(180_000),
+                cover_url: None,
+            });
+        }
+        songs.push(song("队尾歌", Platform::Qq));
+
+        // 当前在 P5（队列下标 5）：父行 + 前省 + P4..P8 + 后省
+        let lines = build_queue_lines(&songs, 5, 46);
+        let texts: Vec<String> = lines
+            .iter()
+            .map(|(l, _)| l.spans.iter().map(|s| s.content.to_string()).collect())
+            .collect();
+        assert!(texts[0].contains("普通歌"));
+        assert!(texts[1].contains("示例合集"), "父行: {}", texts[1]);
+        assert!(texts[2].contains("前 3 P"), "前省略: {}", texts[2]);
+        assert!(texts[3].contains("P4·第4讲"), "前一 P: {}", texts[3]);
+        assert!(texts[4].contains("P5·第5讲"), "当前 P: {}", texts[4]);
+        assert!(texts[5].contains("P6·第6讲"));
+        assert!(texts[6].contains("P7·第7讲"));
+        assert!(texts[7].contains("P8·第8讲"), "后三 P: {}", texts[7]);
+        assert!(texts[8].contains("后 2 P"), "后省略: {}", texts[8]);
+        assert!(texts[9].contains("队尾歌"));
+        assert_eq!(lines.len(), 10);
+        // 当前行标记在 P5 子行上
+        assert!(lines[4].1);
+        // 树形字符：中间 ├───，窗口最后一行因后面还有 P 也用 ├───
+        assert!(texts[3].contains("├───"), "{}", texts[3]);
+        assert!(texts[7].contains("├───"), "截断时不用 └: {}", texts[7]);
+
+        // 当前在 P9（下标 9）：窗口到组末尾，最后一行用 └───
+        let lines = build_queue_lines(&songs, 9, 46);
+        let texts: Vec<String> = lines
+            .iter()
+            .map(|(l, _)| l.spans.iter().map(|s| s.content.to_string()).collect())
+            .collect();
+        assert!(texts.iter().any(|t| t.contains("P10·第10讲") && t.contains("└───")),
+            "组末尾应为 └───: {texts:?}");
+
+        // 当前不在组内：该组只留父行
+        let lines = build_queue_lines(&songs, 0, 46);
+        let texts: Vec<String> = lines
+            .iter()
+            .map(|(l, _)| l.spans.iter().map(|s| s.content.to_string()).collect())
+            .collect();
+        assert_eq!(texts.len(), 3, "折叠后只有 普通歌/父行/队尾歌: {texts:?}");
+        assert!(texts[1].contains("示例合集"));
     }
 
     /// 分 P 面板：所有终端尺寸下不 panic，且能列出分 P 标题。

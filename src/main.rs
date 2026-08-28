@@ -618,7 +618,7 @@ fn prompt_part_selection(v: &VideoParts) -> Result<PartChoice> {
     print_parts_list(v);
     loop {
         eprint!(
-            "回车=全部连播；输入序号=只播该 P；q=取消 [1-{}]：",
+            "回车=全部连播；输入序号=从该 P 开始连播；q=取消 [1-{}]：",
             v.parts.len()
         );
         let mut line = String::new();
@@ -677,13 +677,6 @@ async fn play_bilibili_by_ref(
             PlayMode::Sequential
         }
     };
-    let one_mode = |loop_flag: bool| {
-        if loop_flag {
-            PlayMode::LoopOne
-        } else {
-            PlayMode::Sequential
-        }
-    };
 
     if all_parts {
         if random {
@@ -702,8 +695,17 @@ async fn play_bilibili_by_ref(
                     .await?;
             }
             PartChoice::One(idx) => {
-                let song = bilibili_part_song(&parts, &parts.parts[idx]);
-                play_songs(api.clone(), paths, cfg, vec![song], one_mode(loop_flag), None).await?;
+                // 从选中的 P 开始往后顺序连播
+                let songs: Vec<Song> = parts.parts[idx..]
+                    .iter()
+                    .map(|p| bilibili_part_song(&parts, p))
+                    .collect();
+                println!(
+                    "从 P{} 开始连播（还剩 {} P）。",
+                    parts.parts[idx].page,
+                    songs.len()
+                );
+                play_songs(api.clone(), paths, cfg, songs, queue_mode(loop_flag), None).await?;
             }
             PartChoice::Cancel => println!("已取消播放。"),
         }

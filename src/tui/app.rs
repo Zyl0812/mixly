@@ -457,12 +457,19 @@ async fn run_loop(
             }
             AppEvent::Enter => {
                 if app.show_parts && app.parts_focused {
-                    // 焦点在分 P 面板：播选中的那一 P
+                    // 焦点在分 P 面板：从选中的 P 开始往后顺序连播
                     if let Some(v) = app.parts.clone() {
-                        if let Some(part) = v.parts.get(app.parts_cursor) {
-                            let song = bilibili_part_song(&v, part);
-                            app.queue = PlayQueue::from_songs(vec![song]);
+                        if app.parts_cursor < v.parts.len() {
+                            let songs: Vec<Song> = v.parts[app.parts_cursor..]
+                                .iter()
+                                .map(|p| bilibili_part_song(&v, p))
+                                .collect();
+                            let from = v.parts[app.parts_cursor].page;
+                            let remain = songs.len();
+                            app.queue = PlayQueue::from_songs(songs);
                             close_parts(app);
+                            app.status_message =
+                                format!("从 P{from} 开始连播（还剩 {remain} P）");
                             if let Err(e) = load_current(app, deps).await {
                                 app.error = Some(e.to_string());
                             }
