@@ -46,17 +46,19 @@ const QUEUE_W: u16 = 46;
 const PLAY_INFO_W: u16 = 72;
 /// 跑马灯每格停留毫秒数；主循环约 200ms 一帧，取 250ms 让滚动略慢于重绘
 const MARQUEE_FRAME_MS: u128 = 250;
-/// 切歌后先静止展示的拍数，再开始滚动
-const MARQUEE_DWELL: usize = 6;
+/// 悬停/切歌后先静止展示的拍数（4 × 250ms = 1s），再开始滚动
+const MARQUEE_DWELL: usize = 4;
 /// 名字循环滚动时首尾之间的间隔
 const MARQUEE_GAP: &str = "    ";
 
-/// 单个视图渲染出的可点击区域。播放页没有 ▶/⏸ 按钮，pause 为 None。
+/// 单个视图渲染出的可点击/可悬浮区域。播放页没有 ▶/⏸ 按钮，pause 为 None；
+/// 歌名悬浮区 name 只有播放页有，列表页为 None。
 #[derive(Clone, Copy)]
 struct ViewHits {
     progress: Rect,
     pause: Option<Rect>,
     volume_cells: Rect,
+    name: Option<Rect>,
 }
 
 pub fn draw(f: &mut Frame, app: &mut App) {
@@ -85,19 +87,30 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     // 两个视图各有一条进度条 + 音量格，渲染时顺手记下屏幕 Rect 供鼠标命中
     let mut view_hits: Option<ViewHits> = None;
     let mut list_zones = ListZones::default();
-    // 跑马灯相位：两个视图的超长歌名共用同一个时钟
-    let phase = marquee_phase(app.marquee_epoch);
+    // 歌名悬浮判定：用上一帧记录的命中区 + 当前鼠标位置（命中区是渲染产物，
+    // 本帧的区域要等下面画完才有）。刚悬上去时重置跑马灯时钟，从头停顿再滚。
+    let hover = app.view == ViewMode::Play
+        && matches!((app.hits.song_name, app.mouse),
+            (Some(r), Some((x, y))) if r.width > 0 && x >= r.x && x < r.x + r.width && y == r.y);
+    if hover && !app.name_hovered {
+        app.marquee_epoch = Instant::now();
+    }
+    app.name_hovered = hover;
     match app.view {
         ViewMode::List => list_zones = draw_list_body(f, rows[2], app),
-        ViewMode::Play => view_hits = Some(draw_play_body(f, rows[2], app, phase)),
+        ViewMode::Play => {
+            let phase = marquee_phase(app.marquee_epoch);
+            view_hits = Some(draw_play_body(f, rows[2], app, phase));
+        }
     }
     rule(f, rows[3]);
     if player_h > 0 {
-        view_hits = Some(draw_player(f, rows[4], app, phase));
+        view_hits = Some(draw_player(f, rows[4], app));
     }
     draw_hints(f, rows[5], app);
 
     app.hits.progress_bar = view_hits.map(|vh| vh.progress);
+    app.hits.song_name = view_hits.and_then(|vh| vh.name);
     app.hits.pause_button = view_hits.and_then(|vh| vh.pause);
     app.hits.volume_cells = view_hits.map(|vh| vh.volume_cells);
     app.hits.playlist_tabs = list_zones.tabs;
@@ -918,6 +931,13 @@ fn draw_play_body(f: &mut Frame, area: Rect, app: &App, phase: usize) -> ViewHit
             width: VOL_CELLS as u16,
             height: 1,
         },
+        // 歌名悬浮区：跳过行首 2 格缩进，宽度以右栏实际渲染宽为上限
+        name: Some(Rect {
+            x: cols[2].x + 2,
+            y: cols[2].y + zones.name_line as u16,
+            width: (inner as u16).min(cols[2].width.saturating_sub(2)),
+            height: 1,
+        }),
     }
 }
 
@@ -933,9 +953,11 @@ fn draw_cover(f: &mut Frame, area: Rect, art: &[String]) {
     f.render_widget(Paragraph::new(lines), area);
 }
 
-/// 进度条/音量格在 `now_playing_lines` 返回行里的位置：行下标（含顶部居中
+/// 歌名/进度条/音量格在 `now_playing_lines` 返回行里的位置：行下标（含顶部居中
 /// padding）、条宽（格）、音量格行号与起始列。调用方据此换算屏幕 Rect 做鼠标命中。
 struct PlayPageZones {
+    /// 歌名行：固定是内容块的第 2 行（第 1 行是「正在播放」）
+    name_line: usize,
     prog_line: usize,
     bar_w: usize,
     vol_line: usize,
@@ -984,8 +1006,12 @@ fn now_playing_lines(
         Line::from(vec![
             Span::raw("  "),
             Span::styled(
-                // 歌名放不下时滚动展示全名（marquee），其余行仍截断
-                marquee(&name, inner, phase),
+                // 歌名只在鼠标悬浮时滚动展示全名，平时截断
+                if app.name_hovered {
+                    marquee(&name, inner, phase)
+                } else {
+                    trunc(&name, inner)
+                },
                 Style::default().fg(t::TEXT).add_modifier(Modifier::BOLD),
             ),
         ]),
@@ -1050,6 +1076,7 @@ fn now_playing_lines(
     (
         out,
         PlayPageZones {
+            name_line: pad + 1,
             prog_line: pad + prog_line,
             bar_w,
             vol_line: pad + vol_line,
@@ -1095,7 +1122,7 @@ fn lyric_lines(app: &App, n: usize, width: usize) -> Vec<Line<'static>> {
 
 // ── 播放条（仅列表页）───────────────────────────────────────────────────
 
-fn draw_player(f: &mut Frame, area: Rect, app: &App, phase: usize) -> ViewHits {
+fn draw_player(f: &mut Frame, area: Rect, app: &App) -> ViewHits {
     f.render_widget(Block::default().style(t::player_strip()), area);
     let rows = Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).split(area);
 
@@ -1126,7 +1153,7 @@ fn draw_player(f: &mut Frame, area: Rect, app: &App, phase: usize) -> ViewHits {
                 Style::default().fg(t::ACCENT_DEEP),
             ),
             Span::styled(
-                marquee(&name, (area.width / 3) as usize, phase),
+                trunc(&name, (area.width / 3) as usize),
                 Style::default().fg(t::TEXT).add_modifier(Modifier::BOLD),
             ),
             Span::raw("   "),
@@ -1175,6 +1202,7 @@ fn draw_player(f: &mut Frame, area: Rect, app: &App, phase: usize) -> ViewHits {
             width: VOL_CELLS as u16,
             height: 1,
         },
+        name: None,
     }
 }
 
@@ -1623,6 +1651,8 @@ mod tests {
             last_click: None,
             drag_seek: None,
             marquee_epoch: Instant::now(),
+            mouse: None,
+            name_hovered: false,
             logo_ascii: false,
             show_queue: false,
             show_login: false,

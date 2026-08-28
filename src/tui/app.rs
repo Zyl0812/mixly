@@ -100,6 +100,8 @@ pub struct OverlayZone {
 pub struct HitZones {
     /// 进度条：点击/拖拽 seek
     pub progress_bar: Option<Rect>,
+    /// 播放页歌名行：悬浮触发跑马灯（仅播放页）
+    pub song_name: Option<Rect>,
     /// ▶/⏸ 按钮：点击暂停/继续（仅列表页播放条）
     pub pause_button: Option<Rect>,
     /// 音量格：点击调音量
@@ -137,6 +139,10 @@ pub struct App {
     pub drag_seek: Option<Instant>,
     /// 歌名跑马灯的计时起点：切歌时重置，从头开始停顿再滚动
     pub marquee_epoch: Instant,
+    /// 最近一次鼠标位置（Moved/Down 事件更新）；None = 还没动过鼠标
+    pub mouse: Option<(u16, u16)>,
+    /// 播放页鼠标是否正悬停在歌名上（渲染时每帧根据 hits.song_name 重算）
+    pub name_hovered: bool,
     /// b 切换：播放页封面用纯 ASCII 渲染（块字符错位时的回退），默认 Unicode
     pub logo_ascii: bool,
     /// Q 切换：播放队列浮层（方案 C 把常驻队列列换成了按需浮层）
@@ -216,6 +222,8 @@ pub async fn run_tui(deps: TuiDeps) -> Result<()> {
         last_click: None,
         drag_seek: None,
         marquee_epoch: Instant::now(),
+        mouse: None,
+        name_hovered: false,
         logo_ascii: false,
         show_queue: false,
         show_login: false,
@@ -594,8 +602,16 @@ async fn run_loop(
                 let player = deps.player.lock().await;
                 let _ = player.seek_relative(-5.0).await;
             }
-            AppEvent::MouseDown { x, y } => handle_mouse_down(app, deps, x, y).await,
-            AppEvent::MouseDrag { x, .. } => {
+            AppEvent::MouseMove { x, y } => {
+                // 只记位置：悬浮判定在渲染时做（命中区是渲染产物）
+                app.mouse = Some((x, y));
+            }
+            AppEvent::MouseDown { x, y } => {
+                app.mouse = Some((x, y));
+                handle_mouse_down(app, deps, x, y).await;
+            }
+            AppEvent::MouseDrag { x, y } => {
+                app.mouse = Some((x, y));
                 // 按住进度条拖动：节流 seek（y 可能拖出条所在行，照常跟手）
                 if let Some(last) = app.drag_seek {
                     if last.elapsed() >= DRAG_SEEK_INTERVAL {
@@ -604,7 +620,8 @@ async fn run_loop(
                     }
                 }
             }
-            AppEvent::MouseUp { x, .. } => {
+            AppEvent::MouseUp { x, y } => {
+                app.mouse = Some((x, y));
                 // 松手落锤：补一次精确 seek 并退出拖拽态
                 if app.drag_seek.take().is_some() {
                     drag_seek_to(app, deps, x).await;
