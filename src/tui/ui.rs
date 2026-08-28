@@ -43,7 +43,7 @@ const QUEUE_W: u16 = 46;
 /// 再宽只会把信息块推离封面，整组内容散架。
 const PLAY_INFO_W: u16 = 72;
 
-pub fn draw(f: &mut Frame, app: &App) {
+pub fn draw(f: &mut Frame, app: &mut App) {
     let area = f.area();
     // 暖色底：整屏铺一次，之后各区域只覆盖需要的色带。
     f.render_widget(Block::default().style(t::base()), area);
@@ -66,15 +66,18 @@ pub fn draw(f: &mut Frame, app: &App) {
 
     draw_header(f, rows[0], app);
     rule(f, rows[1]);
+    // 两个视图各有一条进度条，渲染时顺手记下它的屏幕 Rect，供鼠标点击 seek 命中
+    let mut progress_hit: Option<Rect> = None;
     match app.view {
         ViewMode::List => draw_list_body(f, rows[2], app),
-        ViewMode::Play => draw_play_body(f, rows[2], app),
+        ViewMode::Play => progress_hit = Some(draw_play_body(f, rows[2], app)),
     }
     rule(f, rows[3]);
     if player_h > 0 {
-        draw_player(f, rows[4], app);
+        progress_hit = Some(draw_player(f, rows[4], app));
     }
     draw_hints(f, rows[5], app);
+    app.hit_progress = progress_hit;
 
     if app.show_queue && app.view == ViewMode::List && !app.queue.is_empty() {
         draw_queue_overlay(f, area, app);
@@ -642,7 +645,7 @@ fn draw_add_picker_overlay(f: &mut Frame, area: Rect, app: &App) {
 
 // ── 播放页 ──────────────────────────────────────────────────────────────
 
-fn draw_play_body(f: &mut Frame, area: Rect, app: &App) {
+fn draw_play_body(f: &mut Frame, area: Rect, app: &App) -> Rect {
     // 封面最多占一半宽度；由内嵌 PNG 按当前区域实时渲染，任何尺寸比例都正确。
     let art = logo::render(
         area.width / 2,
@@ -661,7 +664,7 @@ fn draw_play_body(f: &mut Frame, area: Rect, app: &App) {
     // 光给上限还不够：还得按内容实际宽度收紧，否则只是把一坨靠左的字装进一个居中的空盒子。
     let avail = area.width.saturating_sub(cover_w);
     let inner = PLAY_INFO_W.min(avail).saturating_sub(4) as usize;
-    let lines = now_playing_lines(app, area.height as usize, inner);
+    let (lines, prog) = now_playing_lines(app, area.height as usize, inner);
     let info_w = lines
         .iter()
         .map(|l| l.width() as u16)
@@ -682,6 +685,13 @@ fn draw_play_body(f: &mut Frame, area: Rect, app: &App) {
         draw_cover(f, cols[1], &art);
     }
     f.render_widget(Paragraph::new(lines), cols[2]);
+    // 和渲染共用 cols[2] 原点 + 行内偏移，命中区不会和显示错位
+    Rect {
+        x: cols[2].x + progress_bar_col(app.snap.time_pos),
+        y: cols[2].y + prog.line as u16,
+        width: prog.bar_w as u16,
+        height: 1,
+    }
 }
 
 fn draw_cover(f: &mut Frame, area: Rect, art: &[String]) {
@@ -696,10 +706,17 @@ fn draw_cover(f: &mut Frame, area: Rect, art: &[String]) {
     f.render_widget(Paragraph::new(lines), area);
 }
 
+/// 进度条在 `now_playing_lines` 返回行里的位置：行下标（含顶部居中 padding）
+/// 与条宽（格）。调用方据此把进度条换算成屏幕 Rect，做鼠标点击命中。
+struct ProgressMeta {
+    line: usize,
+    bar_w: usize,
+}
+
 /// 右栏的行：歌名 / 歌手 / 专辑 / 进度 / 音量 / 歌词，整块垂直居中。
 /// 播放页没有底部播放条，进度和音量就在这里。
 /// 只造行不渲染 —— 调用方要先量出实际宽度才能把整组内容摆到屏幕中间。
-fn now_playing_lines(app: &App, h: usize, inner: usize) -> Vec<Line<'static>> {
+fn now_playing_lines(app: &App, h: usize, inner: usize) -> (Vec<Line<'static>>, ProgressMeta) {
     let (name, artist, album, tag) = match app.queue.current() {
         Some(s) => (
             s.name.clone(),
@@ -761,6 +778,7 @@ fn now_playing_lines(app: &App, h: usize, inner: usize) -> Vec<Line<'static>> {
     // 「2:00」才和上面的歌名、下面的歌词落在同一列。
     let mut prog = vec![Span::raw(" ")];
     prog.extend(progress_spans(app.snap.time_pos, app.snap.duration, bar_w));
+    let prog_line = lines.len();
     lines.push(Line::from(prog));
     let mut vol = vec![Span::raw("  ")];
     vol.extend(volume_spans(app.snap.volume));
@@ -792,7 +810,13 @@ fn now_playing_lines(app: &App, h: usize, inner: usize) -> Vec<Line<'static>> {
     let pad = h.saturating_sub(lines.len()) / 2;
     let mut out: Vec<Line> = (0..pad).map(|_| Line::raw("")).collect();
     out.extend(lines);
-    out
+    (
+        out,
+        ProgressMeta {
+            line: pad + prog_line,
+            bar_w,
+        },
+    )
 }
 
 /// 当前行居中的 n 行歌词，行间留空；共 2n-1 行。
@@ -832,7 +856,7 @@ fn lyric_lines(app: &App, n: usize, width: usize) -> Vec<Line<'static>> {
 
 // ── 播放条（仅列表页）───────────────────────────────────────────────────
 
-fn draw_player(f: &mut Frame, area: Rect, app: &App) {
+fn draw_player(f: &mut Frame, area: Rect, app: &App) -> Rect {
     f.render_widget(Block::default().style(t::player_strip()), area);
     let rows = Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).split(area);
 
@@ -889,6 +913,12 @@ fn draw_player(f: &mut Frame, area: Rect, app: &App) {
         Paragraph::new(Line::from(spans)).style(t::player_strip()),
         rows[1],
     );
+    Rect {
+        x: rows[1].x + progress_bar_col(app.snap.time_pos),
+        y: rows[1].y,
+        width: bar_w as u16,
+        height: 1,
+    }
 }
 
 /// `0:00 ━━━━●────── 4:29`，宽度恒为 `bar_w + 12`。
@@ -1078,7 +1108,7 @@ fn draw_help(f: &mut Frame, area: Rect) {
         ("h / l", "进度 ±5s", "m", "循环模式"),
         ("+ / -", "音量 ±5", "v", "列表 / 播放页"),
         ("b", "封面 Unicode/ASCII", "L", "登录状态"),
-        ("", "", "Esc / q", "返回歌单 / 退出"),
+        ("鼠标", "点进度条跳转", "Esc / q", "返回歌单 / 退出"),
     ];
     let mut lines: Vec<Line> = vec![Line::raw("")];
     for (k1, d1, k2, d2) in rows {
@@ -1152,7 +1182,13 @@ fn render_list_at(f: &mut Frame, area: Rect, items: Vec<ListItem>, cursor: usize
     f.render_stateful_widget(List::new(items), area, &mut state);
 }
 
-fn fmt_time(secs: f64) -> String {
+/// 进度条在行内的起始列：1 格缩进 + 左侧时间列（`{:>5} `）。
+/// `{:>5}` 只补宽不截断，超过 99:59 的时长会撑到 6 格，所以按实际宽度算。
+fn progress_bar_col(pos: f64) -> u16 {
+    (1 + str_width(&format!("{:>5} ", fmt_time(pos)))) as u16
+}
+
+pub(crate) fn fmt_time(secs: f64) -> String {
     if !secs.is_finite() || secs < 0.0 {
         return "0:00".into();
     }
@@ -1259,6 +1295,7 @@ mod tests {
             proxy_active: false,
             error: None,
             view: ViewMode::List,
+            hit_progress: None,
             logo_ascii: false,
             show_queue: false,
             show_login: false,
@@ -1328,7 +1365,7 @@ mod tests {
                         app.focus = FocusPane::Search;
                     }
                     let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
-                    term.draw(|f| draw(f, &app))
+                    term.draw(|f| draw(f, &mut app))
                         .unwrap_or_else(|e| panic!("{w}x{h} {view:?} 渲染失败: {e}"));
                 }
             }
@@ -1360,11 +1397,11 @@ mod tests {
         });
         for (w, h) in [(120u16, 34u16), (80, 24), (40, 10)] {
             let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
-            term.draw(|f| draw(f, &app))
+            term.draw(|f| draw(f, &mut app))
                 .unwrap_or_else(|e| panic!("{w}x{h} 分 P 面板渲染失败: {e}"));
         }
         let mut term = Terminal::new(TestBackend::new(120, 34)).unwrap();
-        term.draw(|f| draw(f, &app)).unwrap();
+        term.draw(|f| draw(f, &mut app)).unwrap();
         let text = buffer_text(&term);
         assert!(text.contains("分 P"), "面板标题应出现: {text}");
         assert!(text.contains("第 2 讲"), "选中行应出现: {text}");
@@ -1379,11 +1416,11 @@ mod tests {
         app.pending_add = vec![song("搜索命中", Platform::Qq)];
         for (w, h) in [(120u16, 34u16), (80, 24), (40, 10)] {
             let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
-            term.draw(|f| draw(f, &app))
+            term.draw(|f| draw(f, &mut app))
                 .unwrap_or_else(|e| panic!("{w}x{h} 歌单选择浮层渲染失败: {e}"));
         }
         let mut term = Terminal::new(TestBackend::new(120, 34)).unwrap();
-        term.draw(|f| draw(f, &app)).unwrap();
+        term.draw(|f| draw(f, &mut app)).unwrap();
         let text = buffer_text(&term);
         assert!(text.contains("加入歌单"), "浮层标题应出现: {text}");
         assert!(text.contains("我的收藏"), "歌单名应出现: {text}");
@@ -1419,7 +1456,7 @@ mod tests {
             },
         ];
         let mut term = Terminal::new(TestBackend::new(120, 34)).unwrap();
-        term.draw(|f| draw(f, &app)).unwrap();
+        term.draw(|f| draw(f, &mut app)).unwrap();
         let text = buffer_text(&term);
         assert!(text.contains("登录状态"), "缺标题: {text}");
         assert!(text.contains("已登录"), "缺已登录: {text}");
@@ -1440,7 +1477,7 @@ mod tests {
         app.show_login = true;
         app.login_task = None; // 无任务：提示按 L 重新检查
         let mut term = Terminal::new(TestBackend::new(120, 34)).unwrap();
-        term.draw(|f| draw(f, &app)).unwrap();
+        term.draw(|f| draw(f, &mut app)).unwrap();
         assert!(buffer_text(&term).contains("按 L 重新检查"));
     }
 
@@ -1453,7 +1490,7 @@ mod tests {
             app.view = ViewMode::Play;
             let h = 40;
             let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
-            term.draw(|f| draw(f, &app)).unwrap();
+            term.draw(|f| draw(f, &mut app)).unwrap();
             let buf = term.backend().buffer();
 
             // 只看主体区（跳过顶栏 2 行、底部分隔 + 快捷键 2 行）
@@ -1490,7 +1527,7 @@ mod tests {
         for view in [ViewMode::List, ViewMode::Play] {
             app.view = view;
             let mut term = Terminal::new(TestBackend::new(120, 34)).unwrap();
-            term.draw(|f| draw(f, &app)).expect("空状态渲染失败");
+            term.draw(|f| draw(f, &mut app)).expect("空状态渲染失败");
         }
     }
 
@@ -1506,7 +1543,7 @@ mod tests {
             app.view = view;
             app.show_queue = queue;
             let mut term = Terminal::new(TestBackend::new(120, 34)).unwrap();
-            term.draw(|f| draw(f, &app)).unwrap();
+            term.draw(|f| draw(f, &mut app)).unwrap();
             println!("\n===== {label} (120x34) =====");
             let buf = term.backend().buffer();
             for y in 0..buf.area.height {
@@ -1549,6 +1586,28 @@ mod tests {
             let c = columns(w);
             let total = 1 + NO_W + TAG_W + c.name + c.artist + c.album + DUR_W + 1;
             assert!(total <= w, "width {w}: 列宽合计 {total} 超了");
+        }
+    }
+
+    #[test]
+    fn progress_hit_rect_covers_the_knob_in_both_views() {
+        for view in [ViewMode::List, ViewMode::Play] {
+            let mut app = demo_app();
+            app.view = view;
+            let mut term = Terminal::new(TestBackend::new(120, 34)).unwrap();
+            term.draw(|f| draw(f, &mut app)).unwrap();
+            let bar = app.hit_progress.expect("渲染后应记录进度条命中区");
+            assert!(bar.width > 0, "{view:?} 命中区宽度不应为 0");
+            // demo_app 播到 120/269，● 把手一定落在条内；命中区必须正好盖住轨道
+            let buf = term.backend().buffer();
+            let row: String = (bar.x..bar.x + bar.width)
+                .map(|x| buf[(x, bar.y)].symbol())
+                .collect();
+            assert!(
+                row.contains('●'),
+                "{view:?} 命中区没盖住轨道（行 {}）: {row}",
+                bar.y
+            );
         }
     }
 

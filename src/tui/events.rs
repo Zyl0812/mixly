@@ -1,4 +1,6 @@
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{
+    self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
+};
 use std::time::Duration;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -27,6 +29,8 @@ pub enum AppEvent {
     VolumeDown,
     SeekForward,
     SeekBack,
+    /// 鼠标左键按下（终端单元格坐标，0 起）。用于点击进度条跳转播放位置。
+    MouseDown { x: u16, y: u16 },
     CycleMode,
     /// Tab：切到下一个歌单（方案 C 里歌单是顶部标签行）
     NextPlaylist,
@@ -48,19 +52,30 @@ pub enum AppEvent {
 }
 
 pub fn poll_event(timeout: Duration, search_mode: bool) -> std::io::Result<Option<AppEvent>> {
-    if event::poll(timeout)? {
-        if let Event::Key(key) = event::read()? {
+    if !event::poll(timeout)? {
+        return Ok(None);
+    }
+    match event::read()? {
+        Event::Key(key) => {
             if key.kind == KeyEventKind::Release {
                 return Ok(Some(AppEvent::Tick));
             }
-            return Ok(Some(if search_mode {
+            Ok(Some(if search_mode {
                 map_key_search(key)
             } else {
                 map_key_normal(key)
-            }));
+            }))
         }
+        // 其余鼠标事件（移动/滚轮/释放）直接丢弃，不唤醒主循环空转
+        Event::Mouse(mouse) => match mouse.kind {
+            MouseEventKind::Down(MouseButton::Left) => Ok(Some(AppEvent::MouseDown {
+                x: mouse.column,
+                y: mouse.row,
+            })),
+            _ => Ok(None),
+        },
+        _ => Ok(None),
     }
-    Ok(None)
 }
 
 fn map_key_search(key: KeyEvent) -> AppEvent {

@@ -8,6 +8,7 @@ use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
 };
 use ratatui::backend::CrosstermBackend;
+use ratatui::layout::Rect;
 use ratatui::Terminal;
 use tokio::sync::Mutex;
 use tracing::warn;
@@ -71,6 +72,8 @@ pub struct App {
     pub error: Option<String>,
     /// v 切换：列表 ⇄ 播放页
     pub view: ViewMode,
+    /// 当前帧进度条的屏幕区域（渲染时每帧重写），鼠标点击 seek 的命中区
+    pub hit_progress: Option<Rect>,
     /// b 切换：播放页封面用纯 ASCII 渲染（块字符错位时的回退），默认 Unicode
     pub logo_ascii: bool,
     /// Q 切换：播放队列浮层（方案 C 把常驻队列列换成了按需浮层）
@@ -146,6 +149,7 @@ pub async fn run_tui(deps: TuiDeps) -> Result<()> {
         proxy_active: deps.proxy.as_url().is_some(),
         error: None,
         view: ViewMode::List,
+        hit_progress: None,
         logo_ascii: false,
         show_queue: false,
         show_login: false,
@@ -572,6 +576,7 @@ async fn run_loop(
                 let player = deps.player.lock().await;
                 let _ = player.seek_relative(-5.0).await;
             }
+            AppEvent::MouseDown { x, y } => seek_from_click(app, deps, x, y).await,
             AppEvent::CycleMode => {
                 app.queue.cycle_mode();
                 app.status_message = format!("模式: {}", app.queue.mode.label());
@@ -749,6 +754,44 @@ async fn nudge_volume(app: &mut App, deps: &TuiDeps, delta: f64) {
     }
 }
 
+/// 命中则返回落点比例 [0,1]；条外（其它行 / 条左右 / 零宽）返回 None。
+fn click_seek_ratio(bar: Rect, x: u16, y: u16) -> Option<f64> {
+    if bar.width == 0 || y != bar.y || x < bar.x || x >= bar.x + bar.width {
+        return None;
+    }
+    Some(((x - bar.x) as f64 / bar.width as f64).clamp(0.0, 1.0))
+}
+
+/// 鼠标点击进度条：按落点比例 seek 到绝对位置。命中区由渲染层每帧记录，
+/// 点击换算和显示用的是同一个 Rect，落点不会和 ● 把手错位。
+async fn seek_from_click(app: &mut App, deps: &TuiDeps, x: u16, y: u16) {
+    let Some(bar) = app.hit_progress else {
+        return;
+    };
+    let Some(ratio) = click_seek_ratio(bar, x, y) else {
+        return;
+    };
+    let dur = app.snap.duration;
+    if !dur.is_finite() || dur <= 0.0 {
+        app.status_message = "时长未知，无法跳转".into();
+        return;
+    }
+    let target = ratio * dur;
+    {
+        let player = deps.player.lock().await;
+        if let Err(e) = player.seek_absolute(target).await {
+            app.error = Some(format!("seek 失败: {e}"));
+            return;
+        }
+    }
+    // 立刻把快照、歌词与卡顿看门狗对齐到落点，不用等下一轮 200ms 轮询
+    app.snap.time_pos = target;
+    app.lyrics.update_index(target);
+    app.last_progress_pos = target;
+    app.last_progress_at = Instant::now();
+    app.status_message = format!("跳转到 {}", ui::fmt_time(target));
+}
+
 async fn load_after_eof(app: &mut App, deps: &TuiDeps) -> Result<()> {
     let attempts = app.queue.len().max(1);
     let mut last_error = None;
@@ -895,6 +938,19 @@ async fn load_current(app: &mut App, deps: &TuiDeps) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn click_seek_ratio_maps_hit_to_unit_interval() {
+        let bar = Rect::new(7, 10, 40, 1);
+        assert_eq!(click_seek_ratio(bar, 7, 10), Some(0.0));
+        assert_eq!(click_seek_ratio(bar, 26, 10), Some(0.475));
+        assert_eq!(click_seek_ratio(bar, 46, 10), Some(0.975));
+        // 条外一律 None：其它行、条左、条右（含右端点）、零宽条
+        assert_eq!(click_seek_ratio(bar, 26, 11), None);
+        assert_eq!(click_seek_ratio(bar, 6, 10), None);
+        assert_eq!(click_seek_ratio(bar, 47, 10), None);
+        assert_eq!(click_seek_ratio(Rect::new(7, 10, 0, 1), 7, 10), None);
+    }
 
     #[test]
     fn stall_condition_requires_current_unpaused_not_eof_and_no_progress() {
