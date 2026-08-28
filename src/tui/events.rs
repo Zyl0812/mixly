@@ -35,16 +35,35 @@ pub enum AppEvent {
     SeekBack,
     /// 鼠标左键按下（终端单元格坐标，0 起）。点击选中 / 双击播放 / 进度条 seek。
     /// 鼠标移动（无按键）。播放页歌名悬浮跑马灯靠它跟踪位置。
-    MouseMove { x: u16, y: u16 },
-    MouseDown { x: u16, y: u16 },
+    MouseMove {
+        x: u16,
+        y: u16,
+    },
+    MouseDown {
+        x: u16,
+        y: u16,
+    },
     /// 鼠标右键按下：按落点弹出上下文菜单（歌曲行/歌单标签）
-    MouseRightDown { x: u16, y: u16 },
+    MouseRightDown {
+        x: u16,
+        y: u16,
+    },
     /// 鼠标左键拖拽（按住移动）。用于进度条拖拽 seek。
-    MouseDrag { x: u16, y: u16 },
+    MouseDrag {
+        x: u16,
+        y: u16,
+    },
     /// 鼠标左键释放。拖拽 seek 的落锤点。
-    MouseUp { x: u16, y: u16 },
+    MouseUp {
+        x: u16,
+        y: u16,
+    },
     /// 滚轮：lines > 0 向下滚，< 0 向上（一次滚动事件 = 3 行）
-    MouseWheel { x: u16, y: u16, lines: i32 },
+    MouseWheel {
+        x: u16,
+        y: u16,
+        lines: i32,
+    },
     CycleMode,
     /// Tab：切到下一个歌单（方案 C 里歌单是顶部标签行）
     NextPlaylist,
@@ -95,7 +114,7 @@ pub fn poll_event(timeout: Duration, search_mode: bool) -> std::io::Result<Optio
                 MouseEventKind::ScrollUp => Ok(Some(AppEvent::MouseWheel { x, y, lines: -3 })),
                 _ => Ok(None),
             }
-        },
+        }
         _ => Ok(None),
     }
 }

@@ -27,7 +27,8 @@ use ratatui::Frame;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::app::{
-    menu_actions, App, FocusPane, InputMode, MenuAction, OverlayKind, OverlayZone, RowZone, ViewMode,
+    menu_actions, App, FocusPane, InputMode, MenuAction, OverlayKind, OverlayZone, RowZone,
+    ViewMode,
 };
 use super::logo;
 use super::theme as t;
@@ -732,7 +733,11 @@ fn draw_parts_overlay(f: &mut Frame, area: Rect, app: &App) -> Option<OverlayZon
     f.render_widget(Clear, rect);
 
     // 焦点在面板时边框用强调色，一眼看出 Tab 切没切过来
-    let border_style = if app.parts_focused { t::accent() } else { t::line() };
+    let border_style = if app.parts_focused {
+        t::accent()
+    } else {
+        t::line()
+    };
     let footer = if app.parts_focused {
         " Enter 播放此 P · a 加此 P · A 加全部 · p/Esc 关 "
     } else {
@@ -951,7 +956,6 @@ fn draw_context_menu(f: &mut Frame, area: Rect, app: &App) -> Option<OverlayZone
         }),
     })
 }
-
 
 // ── 播放页 ──────────────────────────────────────────────────────────────
 
@@ -1265,9 +1269,8 @@ fn draw_player(f: &mut Frame, area: Rect, app: &App) -> ViewHits {
     spans.extend(progress_spans(app.snap.time_pos, app.snap.duration, bar_w));
     spans.push(Span::raw("    "));
     // 音量格起点 = 已排 span 的实际宽度 + 标签宽，超长时长也不会错位
-    let vol_x = rows[1].x
-        + spans.iter().map(|s| s.width()).sum::<usize>() as u16
-        + vol_cells_col as u16;
+    let vol_x =
+        rows[1].x + spans.iter().map(|s| s.width()).sum::<usize>() as u16 + vol_cells_col as u16;
     spans.extend(vol);
     // 模式标签起点 = 已排 span 的实际宽度（点击循环切换 / 右键弹模式菜单）
     let mode_x = rows[1].x + spans.iter().map(|s| s.width()).sum::<usize>() as u16;
@@ -1308,7 +1311,11 @@ fn draw_player(f: &mut Frame, area: Rect, app: &App) -> ViewHits {
 
 /// 底部播放条的暂停/继续按钮字符（也是唯一的可点击暂停按钮）。
 fn pause_icon(paused: bool) -> &'static str {
-    if paused { " ⏸  " } else { " ▶  " }
+    if paused {
+        " ⏸  "
+    } else {
+        " ▶  "
+    }
 }
 
 /// `0:00 ━━━━●────── 4:29`，宽度恒为 `bar_w + 12`。
@@ -1503,7 +1510,12 @@ fn draw_help(f: &mut Frame, area: Rect) -> Option<OverlayZone> {
         ("Enter", "播放选中", "K / J", "歌单内调序"),
         ("空格", "暂停 / 继续", "Q", "播放队列浮层"),
         ("n / N", "下一首 / 上一首", "p", "分 P 面板"),
-        ("h / l", "进度 ±5s（可拖进度条）", "m", "循环模式（可点/右键选）"),
+        (
+            "h / l",
+            "进度 ±5s（可拖进度条）",
+            "m",
+            "循环模式（可点/右键选）",
+        ),
         ("+ / -", "音量 ±5（可点音量格）", "v", "列表 / 播放页"),
         ("b", "封面 Unicode/ASCII", "L", "登录状态"),
         ("单击", "选中歌曲/分P/标签", "滚轮", "滚动列表"),
@@ -1679,8 +1691,6 @@ fn marquee(s: &str, max: usize, phase: usize) -> String {
     }
     out
 }
-
-
 
 #[cfg(test)]
 mod tests {
@@ -1879,8 +1889,12 @@ mod tests {
             .iter()
             .map(|(l, _)| l.spans.iter().map(|s| s.content.to_string()).collect())
             .collect();
-        assert!(texts.iter().any(|t| t.contains("P10·第10讲") && t.contains("└───")),
-            "组末尾应为 └───: {texts:?}");
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.contains("P10·第10讲") && t.contains("└───")),
+            "组末尾应为 └───: {texts:?}"
+        );
 
         // 当前不在组内：该组只留父行
         let lines = build_queue_lines(&songs, 0, 46);
@@ -2149,7 +2163,10 @@ mod tests {
             .collect();
         // 宽字符的占位格会读出空格，去空格后再比
         let tab_text = tab_text.replace(' ', "");
-        assert!(tab_text.contains("通勤路上"), "标签命中区没盖住歌单名: {tab_text}");
+        assert!(
+            tab_text.contains("通勤路上"),
+            "标签命中区没盖住歌单名: {tab_text}"
+        );
 
         // 主列表：4 首歌不滚动，first_row = 0；点屏幕行 y+1 应映射到数据下标 1
         let rows = app.hits.song_rows.expect("列表页应记录主列表命中区");
