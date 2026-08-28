@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
 use clap::Parser;
-use mixly::api::{bilibili_part_song, canonical_id, has_explicit_page, VideoParts};
+use mixly::api::{bilibili_part_song, has_explicit_page, VideoParts};
 use mixly::cli::{
     Cli, Commands, ConfigCmd, LocalCmd, LoginPlatform, PlatformArg, PlaylistCmd, PreferArg,
     SkillCmd, StatusLineCmd,
@@ -14,6 +14,7 @@ use mixly::config::{
     preferred_platform_from_config, quality_from_config, resolve_proxy, save_config, AppPaths,
     ProxyDecision,
 };
+use mixly::fmt_hms;
 use mixly::local::{song_for_play_path, LocalLibrary};
 use mixly::lyrics::lyrics_state_from_lrc;
 use mixly::player::MpvPlayer;
@@ -580,41 +581,31 @@ fn print_parts_list(v: &VideoParts) {
     for p in &v.parts {
         let dur = p
             .duration_ms
-            .map(fmt_duration)
+            .map(|ms| fmt_hms(ms / 1000))
             .unwrap_or_else(|| "--:--".to_string());
         let part = if p.part.trim().is_empty() {
             format!("P{}", p.page)
         } else {
             p.part.clone()
         };
+        // 这里的 id 一律带 :pN（P1 也带）：裸 BV 会被当成"整个视频"走全部连播，
+        // 照抄这一列才能精确播这一 P。
         println!(
-            "  {:>3}. {}  {}  id={}",
-            p.page,
-            part,
-            dur,
-            canonical_id(&v.bvid, p.page)
+            "  {:>3}. {}  {}  id={}:p{}",
+            p.page, part, dur, v.bvid, p.page
         );
     }
 }
 
-fn fmt_duration(ms: u64) -> String {
-    let s = ms / 1000;
-    if s >= 3600 {
-        format!("{}:{:02}:{:02}", s / 3600, s % 3600 / 60, s % 60)
-    } else {
-        format!("{}:{:02}", s / 60, s % 60)
-    }
-}
-
-enum PartChoice {
-    All,
-    One(usize),
-    Cancel,
-}
-
-/// 交互式分 P 选择：列清单 → 回车/a=全部连播（默认），序号=单 P，q=取消。
-fn prompt_part_selection(v: &VideoParts) -> Result<PartChoice> {
-    println!("「{}」 UP主：{}，共 {} P：", v.title, v.author, v.parts.len());
+/// 交互式分 P 选择：列清单 → 回车/a=全部连播（默认），序号=从该 P 起连播，q=取消。
+/// 返回起播下标；`None` = 取消播放。
+fn prompt_part_selection(v: &VideoParts) -> Result<Option<usize>> {
+    println!(
+        "「{}」 UP主：{}，共 {} P：",
+        v.title,
+        v.author,
+        v.parts.len()
+    );
     print_parts_list(v);
     loop {
         eprint!(
@@ -623,21 +614,18 @@ fn prompt_part_selection(v: &VideoParts) -> Result<PartChoice> {
         );
         let mut line = String::new();
         if std::io::stdin().read_line(&mut line)? == 0 {
-            return Ok(PartChoice::All); // EOF（如管道被关闭）走默认：全部连播
+            return Ok(Some(0)); // EOF（如管道被关闭）走默认：全部连播
         }
         let t = line.trim();
-        if t.is_empty() {
-            return Ok(PartChoice::All);
+        if t.is_empty() || t.eq_ignore_ascii_case("a") {
+            return Ok(Some(0));
         }
         if t.eq_ignore_ascii_case("q") {
-            return Ok(PartChoice::Cancel);
-        }
-        if t.eq_ignore_ascii_case("a") {
-            return Ok(PartChoice::All);
+            return Ok(None);
         }
         if let Ok(n) = t.parse::<usize>() {
             if (1..=v.parts.len()).contains(&n) {
-                return Ok(PartChoice::One(n - 1));
+                return Ok(Some(n - 1));
             }
         }
         eprintln!("输入无效，请重新输入。");
@@ -667,62 +655,48 @@ async fn play_bilibili_by_ref(
         return Ok(false);
     }
 
-    let all_songs = |parts: &VideoParts| -> Vec<Song> {
-        parts.parts.iter().map(|p| bilibili_part_song(parts, p)).collect()
+    // 起播下标：--all-parts 和非交互调用都从 P1 起全部连播，只有交互态才问用户。
+    let start = if all_parts || !std::io::stdin().is_terminal() {
+        if !all_parts {
+            // 非交互（脚本/agent 调用）：提示怎么单独播某一 P
+            eprintln!(
+                "提示：「{}」共 {} P，按顺序连播全部。只播某一 P：URL 加 ?p=N 或用 {}:pN；查看分 P：mixly parts {id}。",
+                parts.title,
+                parts.parts.len(),
+                parts.bvid
+            );
+        }
+        Some(0)
+    } else {
+        prompt_part_selection(&parts)?
     };
-    let queue_mode = |loop_flag: bool| {
-        if loop_flag {
-            PlayMode::LoopAll
-        } else {
-            PlayMode::Sequential
-        }
+    let Some(start) = start else {
+        println!("已取消播放。");
+        return Ok(true);
     };
 
-    if all_parts {
-        if random {
-            eprintln!("提示: --all-parts 按分 P 顺序连播，忽略 --random");
-        }
-        println!("「{}」共 {} P，按顺序连播。", parts.title, parts.parts.len());
-        play_songs(api.clone(), paths, cfg, all_songs(&parts), queue_mode(loop_flag), None).await?;
-        return Ok(true);
-    }
-
-    if std::io::stdin().is_terminal() {
-        match prompt_part_selection(&parts)? {
-            PartChoice::All => {
-                println!("「{}」共 {} P，按顺序连播。", parts.title, parts.parts.len());
-                play_songs(api.clone(), paths, cfg, all_songs(&parts), queue_mode(loop_flag), None)
-                    .await?;
-            }
-            PartChoice::One(idx) => {
-                // 从选中的 P 开始往后顺序连播
-                let songs: Vec<Song> = parts.parts[idx..]
-                    .iter()
-                    .map(|p| bilibili_part_song(&parts, p))
-                    .collect();
-                println!(
-                    "从 P{} 开始连播（还剩 {} P）。",
-                    parts.parts[idx].page,
-                    songs.len()
-                );
-                play_songs(api.clone(), paths, cfg, songs, queue_mode(loop_flag), None).await?;
-            }
-            PartChoice::Cancel => println!("已取消播放。"),
-        }
-        return Ok(true);
-    }
-
-    // 非交互（脚本/agent 调用）：多 P 默认全部按顺序连播；要单 P 用 ?p=N 或 BV:pN
-    eprintln!(
-        "提示：「{}」共 {} P，按顺序连播全部。只播某一 P：URL 加 ?p=N 或用 {}:pN；查看分 P：mixly parts {id}。",
-        parts.title,
-        parts.parts.len(),
-        parts.bvid
-    );
     if random {
-        eprintln!("提示: 多 P 连播按分 P 顺序，忽略 --random");
+        eprintln!("提示: 多 P 视频按分 P 顺序连播，忽略 --random");
     }
-    play_songs(api.clone(), paths, cfg, all_songs(&parts), queue_mode(loop_flag), None).await?;
+    let songs: Vec<Song> = parts.parts[start..]
+        .iter()
+        .map(|p| bilibili_part_song(&parts, p))
+        .collect();
+    if start == 0 {
+        println!("「{}」共 {} P，按顺序连播。", parts.title, songs.len());
+    } else {
+        println!(
+            "从 P{} 开始连播（还剩 {} P）。",
+            parts.parts[start].page,
+            songs.len()
+        );
+    }
+    let mode = if loop_flag {
+        PlayMode::LoopAll
+    } else {
+        PlayMode::Sequential
+    };
+    play_songs(api.clone(), paths, cfg, songs, mode, None).await?;
     Ok(true)
 }
 

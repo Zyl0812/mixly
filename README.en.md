@@ -100,9 +100,18 @@ mixly search "海阔天空" --platform all
 mixly play "晴天"                            # play by song name
 mixly play qq <song_id>                      # exact: platform + id
 mixly play bilibili BV1xx411c7mD             # BV id / av id / video URL
-mixly parts BV1xx411c7mD                     # multi-part video: list every part
-mixly play bilibili BV1xx411c7mD --all-parts # multi-part video: play all in order
+mixly parts BV1xx411c7mD                     # multi-part video: list parts (no./title/length/id)
+mixly play bilibili BV1xx411c7mD:p3          # play part 3 only (copy the id from `parts`)
+mixly play bilibili BV1xx411c7mD --all-parts # multi-part video: play all, no prompt
 ```
+
+What a multi-part video (collection, full album, full-length live) does by default:
+
+- typed in a terminal → lists every part and **stops to ask**: Enter / `a` plays them all,
+  a number starts from that part, `q` cancels;
+- in a script, an agent, or any non-interactive environment → no prompt, **all parts in order**;
+- to play one part only, use `BV...:pN` or add `?p=N` to the URL — neither triggers the flow above;
+- `--all-parts` only skips the prompt; without it you still get every part.
 
 ### Manage playlists
 
@@ -167,17 +176,30 @@ mixly tui
 | Key | Action |
 |---|---|
 | `j` / `k` | Move |
+| `Tab` / `⇧Tab` | Switch playlist (toggles focus while the parts panel is open) |
 | `Enter` | Play selection |
 | `Space` | Pause / resume |
+| `K` / `J` | Move the selected song up / down in the playlist |
 | `n` / `N` | Next / previous |
 | `/` | Search |
-| `a` | Add to playlist (pops a playlist picker, Enter to confirm) |
+| `a` | Add the selected search hit / part to a playlist (playlist picker, Enter to confirm; no-op in the playlist list) |
 | `p` | Bilibili multi-part panel (focused on open, Enter plays a part, `a` adds one part, `A` adds all, Tab back to main list) |
+| `d` | Delete the selected song from the playlist (no-op on search hits) |
+| `D` | Delete the current playlist (press again within 3s to confirm) |
+| Right click | Context menu: song row = play / delete / reorder, playlist tab = delete playlist, search hit = play / add to playlist |
 | `+` / `-` | Volume |
 | `h` / `l` | Seek ±5s |
-| `m` | Cycle play mode |
+| `m` | Cycle play mode (or left-click "模式" to cycle, right-click for the mode menu) |
+| `Q` | Play queue overlay (parts of one video collapse into a tree) |
+| `v` | List view / now-playing view |
+| `b` | Cover art Unicode / ASCII |
 | `L` | Login status (account / token expiry, live check for Bilibili) |
+| `?` | All shortcuts |
+| `Esc` | Close the parts panel / leave search results / quit |
 | `q` | Quit |
+
+Mouse: click selects a song, part or playlist tab, double-click plays; the wheel scrolls lists and
+overlays; the progress bar is clickable and draggable; so are the volume cells; right click as above.
 
 ## Agent skill
 

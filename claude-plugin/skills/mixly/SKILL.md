@@ -25,16 +25,17 @@ allowed-tools:
 5. 搜索输出行 `[平台] 歌名-专辑-歌手  id=X`：播放/加歌单用 `id=` 的值；平台参数固定 `netease` | `qq` | `bilibili` | `local`，不要用中文。
 6. 不要并行开多个 play（抢 mpv 管道）；不要把 token 文件内容贴进对话（含 B站 `bilibili_token.json`）。
 7. B站 只播放普通 UGC 视频的音频，无歌词属正常；默认不选 B站 版本，只有用户明确要求时才用。
-8. B站多 P 视频：裸 BV/URL 播放默认**全部 P 按顺序连播**；用户只要某一 P 时，先 `mixly parts <id>` 列出分 P 标题问选哪 P，再用 `id=BV:pN` 或 URL `?p=N` 精确播单 P。
+8. B站多 P 视频：裸 BV/URL 播放默认**全部 P 按顺序连播**；用户只要某一 P 时，先 `mixly parts <id>` 列出分 P 标题问选哪 P，再把该行的 `id=BV...:pN` 原样拿去播（或 URL 加 `?p=N`）。`--all-parts` 只是跳过交互提问，不加也是全部连播。
 
 ## 命令速查
 
 ```powershell
 mixly search "关键词" [--platform all|netease|qq|bilibili|local] [--limit 10]
 mixly play qq 0039MnYb0qxYhV                        # 平台 + id 精确播
-mixly play bilibili BV1xx411c7mD                    # B站：BV 号（视频音频）
-mixly play bilibili https://www.bilibili.com/video/BV1xx/?p=2   # 播指定分 P
-mixly play bilibili BV1xx411c7mD --all-parts     # 多分 P 全部连播
+mixly play bilibili BV1xx411c7mD                    # B站：BV 号（多 P 视频=全部连播）
+mixly play bilibili BV1xx411c7mD:p3                 # 只播第 3 P（parts 输出的 id）
+mixly play bilibili https://www.bilibili.com/video/BV1xx/?p=2   # 同上，URL 写法
+mixly play bilibili BV1xx411c7mD --all-parts     # 同上，且跳过交互提问
 mixly parts BV1xx411c7mD                          # 列出全部分 P（序号/标题/时长/id）
 mixly play "晴天" [--platform qq] [--loop]           # 歌名搜索播（优先完全匹配；同名歌单优先播歌单）
 mixly play "通勤" [--playlist] [--random] [--loop]   # 歌单：--playlist 强制按歌单，--random 打乱，--loop 循环

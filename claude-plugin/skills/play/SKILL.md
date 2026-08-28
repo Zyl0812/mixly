@@ -27,13 +27,16 @@ allowed-tools:
 3. 同一时间只保留一个播放进程（多实例会争抢 mpv 管道）。
 4. 登录要人扫码：`mixly login --platform netease|qq|bilibili`，不要假装已登录。
 5. 不要把 token 文件内容贴进对话。
+6. B站多 P 视频（合集/专辑/Live 全场）：裸 BV/URL 播放默认**全部 P 按顺序连播**。用户只要某一 P 时，先 `mixly parts <id>` 列出分 P 问选哪 P，再用它输出的 `BV...:pN` 或 URL `?p=N` 精确播。
 
 ## 命令速查
 
 ```powershell
 mixly play qq 0039MnYb0qxYhV                  # 平台 + id 精确播
 mixly play "晴天" --platform qq               # 歌名搜索播
-mixly play bilibili BV1xx411c7mD             # B站 视频音频
+mixly play bilibili BV1xx411c7mD             # B站 视频音频（多 P 视频=全部连播）
+mixly parts BV1xx411c7mD                     # 列出全部分 P（序号/标题/时长/id）
+mixly play bilibili BV1xx411c7mD:p3          # 只播第 3 P
 mixly play "通勤" --playlist --loop           # 歌单播放
 mixly playlist play "通勤" --random           # 随机播放歌单
 mixly status --json                          # 机器可读状态（调试用）

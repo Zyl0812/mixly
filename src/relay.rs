@@ -105,7 +105,9 @@ impl AudioRelay {
                         let cl = serve_client.clone();
                         tokio::spawn(async move {
                             if let Err(e) = handle_conn(stream, st, cl).await {
-                                warn!(error = %e, "relay connection ended with error");
+                                // mpv 换歌/seek 时主动断连也走这里，真正的上游失败
+                                // 在 proxy_stream 里已逐次 warn，这里保持 debug 不吵。
+                                debug!(error = %e, "relay connection ended");
                             }
                         });
                     }
@@ -233,18 +235,17 @@ async fn handle_conn(
         write_simple(&mut stream, 410, "Gone", b"stale track").await?;
         return Ok(());
     }
+    // current 一直活到函数结束：它持有预取缓存文件的 guard，提前 drop 会把文件删掉
     let generation = current.generation;
-    let track = current.source;
-    let _cache_guard = current.cache;
-
+    let mut progress = AttemptProgress::default();
     match proxy_stream(
         &mut stream,
         &client,
-        &track,
+        &current,
         range.as_deref(),
         method == "HEAD",
         &state,
-        generation,
+        &mut progress,
     )
     .await
     {
@@ -263,10 +264,9 @@ async fn handle_conn(
             }
             // 响应头尚未发给 mpv 时补一个 502，让 mpv 走自己的错误处理/重连；
             // 头已发出则只能断开（body 已交付的字节数与头部承诺不一致时再写数据会污染流）。
-            if e.downcast_ref::<ProxyFailure>()
-                .is_some_and(|pf| !pf.headers_sent)
-            {
-                let _ = write_simple(&mut stream, 502, "Bad Gateway", b"upstream unavailable").await;
+            if !progress.headers_sent {
+                let _ =
+                    write_simple(&mut stream, 502, "Bad Gateway", b"upstream unavailable").await;
             }
             Err(e)
         }
@@ -277,60 +277,34 @@ async fn handle_conn(
 /// 长视频一次播放可能续传十几次，上限给足但保留防死循环兜底。
 const MAX_UPSTREAM_ATTEMPTS: usize = 64;
 
-/// 上游返回的错误状态（401/403 等），触发播放链接刷新。
-#[derive(Debug)]
-struct UpstreamStatus(reqwest::StatusCode);
-
-impl std::fmt::Display for UpstreamStatus {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "upstream status {}", self.0)
-    }
-}
-
-impl std::error::Error for UpstreamStatus {}
-
-/// 中继彻底失败：携带"是否已向下游发过响应头"，供 handle_conn 决定能否补写 502。
-#[derive(Debug)]
-struct ProxyFailure {
-    source: anyhow::Error,
-    headers_sent: bool,
-}
-
-impl std::fmt::Display for ProxyFailure {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{:#}", self.source)
-    }
-}
-
-impl std::error::Error for ProxyFailure {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(self.source.as_ref())
-    }
-}
-
-/// 单次上游尝试的进度：响应头是否已发、下一个待投递字节的资源绝对偏移、资源总长。
+/// 上游尝试的进度：响应头是否已发（handle_conn 据此决定能否补 502）、下一个待投递
+/// 字节的资源绝对偏移、资源总长，以及最近一次失败是否为上游状态码错误（401/403 等，
+/// 要求刷新播放链接）。
 #[derive(Default)]
 struct AttemptProgress {
     headers_sent: bool,
     next_byte: u64,
     total: Option<u64>,
+    status_error: bool,
 }
 
 async fn proxy_stream(
     stream: &mut TcpStream,
     client: &reqwest::Client,
-    track: &TrackSource,
+    current: &ActiveTrack,
     range: Option<&str>,
     head_only: bool,
     state: &Arc<Mutex<RelayState>>,
-    generation: u64,
+    progress: &mut AttemptProgress,
 ) -> Result<()> {
-    if let Some(path) = track.local_cache.as_ref() {
+    if let Some(path) = current.source.local_cache.as_ref() {
+        // 本地缓存自己写头，失败时无从判断写到哪一步，一律不补 502（与原行为一致）。
+        progress.headers_sent = true;
         return serve_local_file(stream, path, range, head_only).await;
     }
 
-    let mut track = track.clone();
-    let mut progress = AttemptProgress::default();
+    let generation = current.generation;
+    let mut track = current.source.clone();
     let mut retried_same_url = false;
     let mut last_err: Option<anyhow::Error> = None;
 
@@ -347,12 +321,11 @@ async fn proxy_stream(
         }
 
         // 头已发出后只能按断点续传：从已交付偏移继续拉，裸写 body 给 mpv。
-        let effective_range;
-        if progress.headers_sent {
-            effective_range = Some(format!("bytes={}-", progress.next_byte));
+        let effective_range = if progress.headers_sent {
+            Some(format!("bytes={}-", progress.next_byte))
         } else {
-            effective_range = range.map(str::to_string);
-        }
+            range.map(str::to_string)
+        };
 
         match proxy_attempt(
             &mut *stream,
@@ -360,13 +333,13 @@ async fn proxy_stream(
             &track,
             effective_range.as_deref(),
             head_only,
-            &mut progress,
+            &mut *progress,
         )
         .await
         {
             Ok(()) => return Ok(()),
             Err(e) => {
-                let is_status = e.downcast_ref::<UpstreamStatus>().is_some();
+                let is_status = progress.status_error;
                 warn!(
                     attempt,
                     headers_sent = progress.headers_sent,
@@ -396,11 +369,7 @@ async fn proxy_stream(
         }
     }
 
-    Err(ProxyFailure {
-        source: last_err.unwrap_or_else(|| anyhow!("upstream attempts exhausted")),
-        headers_sent: progress.headers_sent,
-    }
-    .into())
+    Err(last_err.unwrap_or_else(|| anyhow!("upstream attempts exhausted")))
 }
 
 /// 调用曲目的 refresh hook 换新播放链接，并同步到共享状态（后续 mpv 重连直接用新链接）。
@@ -440,6 +409,7 @@ async fn proxy_attempt(
     head_only: bool,
     progress: &mut AttemptProgress,
 ) -> Result<()> {
+    progress.status_error = false;
     let mut headers = cdn_headers(track.platform, track.referer.as_deref());
     if let Some(r) = range {
         headers.insert(
@@ -456,16 +426,18 @@ async fn proxy_attempt(
         .context("upstream request")?;
 
     let status = resp.status();
-    if status.as_u16() == 403 || status.as_u16() == 401 {
-        return Err(UpstreamStatus(status).into());
-    }
     // 续传时 416 说明已交付到资源末尾（如最后一字节后连接被重置），视为完成。
     if progress.headers_sent && status.as_u16() == 416 {
-        debug!(next_byte = progress.next_byte, "resume hit end of resource (416)");
+        debug!(
+            next_byte = progress.next_byte,
+            "resume hit end of resource (416)"
+        );
         return Ok(());
     }
+    // 401/403（链接过期）也落在这里：打上状态错误标记，调用方据此刷新播放链接。
     if !(status.is_success() || status.as_u16() == 206) {
-        return Err(UpstreamStatus(status).into());
+        progress.status_error = true;
+        return Err(anyhow!("upstream status {status}"));
     }
 
     let status_code = status.as_u16();
@@ -484,23 +456,25 @@ async fn proxy_attempt(
     let (first_byte, mut skip) = if progress.headers_sent {
         let expected = progress.next_byte;
         match content_range {
-            Some((start, _, _)) if start > expected => {
-                return Err(anyhow!(
-                    "upstream resumed at {start}, expected {expected}"
-                ));
+            Some((start, _)) if start > expected => {
+                return Err(anyhow!("upstream resumed at {start}, expected {expected}"));
             }
-            Some((start, _, _)) => (start, expected - start),
+            Some((start, _)) => (start, expected - start),
             // 上游忽略 Range 回 200：从头读，丢弃已交付的 expected 字节。
             None => (0, expected),
         }
     } else {
-        (content_range.map(|(start, _, _)| start).unwrap_or(0), 0)
+        (content_range.map(|(start, _)| start).unwrap_or(0), 0)
     };
 
     // 资源总长校验：刷新出的新链接若指向不同资源（如码率变了），续传会拼出错位数据。
     let total = content_range
-        .and_then(|(_, _, total)| total)
-        .or(if status_code == 200 { content_length } else { None });
+        .and_then(|(_, total)| total)
+        .or(if status_code == 200 {
+            content_length
+        } else {
+            None
+        });
     if progress.headers_sent {
         if let (Some(got), Some(want)) = (total, progress.total) {
             if got != want {
@@ -522,11 +496,7 @@ async fn proxy_attempt(
             .and_then(|v| v.to_str().ok())
             .unwrap_or("application/octet-stream")
             .to_string();
-        let content_length_s = resp
-            .headers()
-            .get(reqwest::header::CONTENT_LENGTH)
-            .and_then(|v| v.to_str().ok())
-            .map(|s| s.to_string());
+        let content_length_s = content_length.map(|n| n.to_string());
         let content_range_s = resp
             .headers()
             .get(reqwest::header::CONTENT_RANGE)
@@ -569,7 +539,11 @@ async fn proxy_attempt(
             skip -= chunk.len() as u64;
             continue;
         }
-        let data: &[u8] = if skip > 0 { &chunk[skip as usize..] } else { &chunk };
+        let data: &[u8] = if skip > 0 {
+            &chunk[skip as usize..]
+        } else {
+            &chunk
+        };
         skip = 0;
         stream.write_all(data).await?;
         progress.next_byte += data.len() as u64;
@@ -578,16 +552,12 @@ async fn proxy_attempt(
     Ok(())
 }
 
-/// 解析 `Content-Range: bytes <start>-<end>/<total>`（total 可为 `*`）。
-fn parse_content_range(value: &str) -> Option<(u64, u64, Option<u64>)> {
+/// 解析 `Content-Range: bytes <start>-<end>/<total>` 里的 start 与 total（total 可为 `*`）。
+fn parse_content_range(value: &str) -> Option<(u64, Option<u64>)> {
     let rest = value.trim().strip_prefix("bytes ")?;
     let (range, total) = rest.split_once('/')?;
-    let (start, end) = range.split_once('-')?;
-    Some((
-        start.trim().parse().ok()?,
-        end.trim().parse().ok()?,
-        total.trim().parse().ok(),
-    ))
+    let start = range.split_once('-')?.0;
+    Some((start.trim().parse().ok()?, total.trim().parse().ok()))
 }
 
 /// 从本地预取文件提供音频，正确处理 `Range`（与 CDN 中继语义一致）。
@@ -983,9 +953,8 @@ mod tests {
             .unwrap();
         let path = relay.current_url();
         let path = path.split_once("/current").unwrap().1;
-        let req = format!(
-            "GET /current{path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
-        );
+        let req =
+            format!("GET /current{path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
         sock.write_all(req.as_bytes()).await.unwrap();
         let mut resp = Vec::new();
         sock.read_to_end(&mut resp).await.unwrap();
@@ -1042,9 +1011,7 @@ mod tests {
                 url: format!("http://127.0.0.1:{bad_port}/audio"),
                 platform: Platform::Netease,
                 refresh: Some(Arc::new(move || -> RefreshFuture {
-                    Box::pin(
-                        async move { Ok(format!("http://127.0.0.1:{good_port}/audio")) },
-                    )
+                    Box::pin(async move { Ok(format!("http://127.0.0.1:{good_port}/audio")) })
                 })),
                 local_cache: None,
                 referer: None,
@@ -1056,9 +1023,8 @@ mod tests {
             .unwrap();
         let path = relay.current_url();
         let path = path.split_once("/current").unwrap().1;
-        let req = format!(
-            "GET /current{path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
-        );
+        let req =
+            format!("GET /current{path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
         sock.write_all(req.as_bytes()).await.unwrap();
         let mut resp = Vec::new();
         sock.read_to_end(&mut resp).await.unwrap();

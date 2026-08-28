@@ -157,15 +157,7 @@ fn safe_fmt_time(secs: f64) -> String {
     if !secs.is_finite() || secs < 0.0 {
         return "--:--".to_string();
     }
-    let total = secs as u64;
-    let s = total % 60;
-    let m = (total / 60) % 60;
-    let h = total / 3600;
-    if h > 0 {
-        format!("{h}:{:02}:{:02}", m, s)
-    } else {
-        format!("{m:02}:{s:02}")
-    }
+    crate::models::fmt_hms(secs as u64)
 }
 
 fn percent(pos: f64, dur: f64) -> u64 {

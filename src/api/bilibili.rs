@@ -1417,10 +1417,16 @@ mod tests {
     fn explicit_page_detection() {
         assert!(!has_explicit_page("BV1xx411c7mD"));
         assert!(!has_explicit_page("av123456"));
-        assert!(!has_explicit_page("https://www.bilibili.com/video/BV1xx411c7mD"));
+        assert!(!has_explicit_page(
+            "https://www.bilibili.com/video/BV1xx411c7mD"
+        ));
         assert!(has_explicit_page("BV1xx411c7mD:p2"));
-        assert!(has_explicit_page("https://www.bilibili.com/video/BV1xx411c7mD?p=2"));
-        assert!(has_explicit_page("https://www.bilibili.com/video/BV1xx411c7mD?p=1&spm=x"));
+        assert!(has_explicit_page(
+            "https://www.bilibili.com/video/BV1xx411c7mD?p=2"
+        ));
+        assert!(has_explicit_page(
+            "https://www.bilibili.com/video/BV1xx411c7mD?p=1&spm=x"
+        ));
         // 非法分 P 后缀不算显式
         assert!(!has_explicit_page("BV1xx411c7mD:p0"));
         assert!(!has_explicit_page("BV1xx411c7mD:pabc"));

@@ -22,7 +22,8 @@ pub use config::{
     Config, ProxyDecision,
 };
 pub use models::{
-    LoginState, LyricsState, Platform, PlatformLoginInfo, PlayMode, Playlist, Quality, Song,
+    fmt_hms, LoginState, LyricsState, Platform, PlatformLoginInfo, PlayMode, Playlist, Quality,
+    Song,
 };
 pub use playlist::{PlayQueue, PlaylistStore};
 pub use relay::{range_response_meta, AudioRelay, TrackSource};

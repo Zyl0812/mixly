@@ -286,6 +286,17 @@ impl PlayMode {
     }
 }
 
+/// 时长展示：`mm:ss`，超过一小时才带小时段（`h:mm:ss`）。
+/// TUI 进度条另有一份 `m:ss`（不补零）的实现，那边宽度是排版硬约束，不共用。
+pub fn fmt_hms(secs: u64) -> String {
+    let (h, m, s) = (secs / 3600, secs % 3600 / 60, secs % 60);
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m:02}:{s:02}")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

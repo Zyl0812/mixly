@@ -16,7 +16,7 @@
 
 use std::time::Instant;
 
-use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
@@ -27,8 +27,8 @@ use ratatui::Frame;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::app::{
-    menu_actions, App, FocusPane, InputMode, MenuAction, OverlayKind, OverlayZone, RowZone,
-    ViewMode,
+    menu_actions, App, FocusPane, HitZones, InputMode, MenuAction, OverlayKind, OverlayZone,
+    RowZone, ViewMode,
 };
 use super::logo;
 use super::theme as t;
@@ -42,6 +42,8 @@ const NO_W: usize = 3;
 const DUR_W: usize = 6;
 /// 音量条格数
 const VOL_CELLS: usize = 10;
+/// 音量格前面的标签，其显示宽度就是格子在行内的起始偏移
+const VOL_LABEL: &str = "音量 ";
 /// 队列浮层宽度
 const QUEUE_W: u16 = 46;
 /// 播放页右栏宽度上限。够放下 46 格进度条和绝大多数歌词行；
@@ -53,18 +55,6 @@ const MARQUEE_FRAME_MS: u128 = 250;
 const MARQUEE_DWELL: usize = 4;
 /// 名字循环滚动时首尾之间的间隔
 const MARQUEE_GAP: &str = "    ";
-
-/// 单个视图渲染出的可点击/可悬浮区域。播放页没有 ▶/⏸ 按钮，pause 为 None；
-/// 歌名悬浮区 name 只有播放页有，列表页为 None。
-#[derive(Clone, Copy)]
-struct ViewHits {
-    progress: Rect,
-    pause: Option<Rect>,
-    volume_cells: Rect,
-    name: Option<Rect>,
-    /// 「模式」标签（列表页播放条 / 播放页音量行各有一个）
-    mode: Option<Rect>,
-}
 
 pub fn draw(f: &mut Frame, app: &mut App) {
     let area = f.area();
@@ -89,59 +79,78 @@ pub fn draw(f: &mut Frame, app: &mut App) {
 
     draw_header(f, rows[0], app);
     rule(f, rows[1]);
-    // 两个视图各有一条进度条 + 音量格，渲染时顺手记下屏幕 Rect 供鼠标命中
-    let mut view_hits: Option<ViewHits> = None;
-    let mut list_zones = ListZones::default();
+    // 命中区每帧重建：各绘制函数顺手把自己画出来的屏幕 Rect 记进去
+    let mut hits = HitZones::default();
     // 歌名悬浮判定：用上一帧记录的命中区 + 当前鼠标位置（命中区是渲染产物，
     // 本帧的区域要等下面画完才有）。刚悬上去时重置跑马灯时钟，从头停顿再滚。
     let hover = app.view == ViewMode::Play
         && matches!((app.hits.song_name, app.mouse),
-            (Some(r), Some((x, y))) if r.width > 0 && x >= r.x && x < r.x + r.width && y == r.y);
+            (Some(r), Some((x, y))) if r.contains(Position::new(x, y)));
     if hover && !app.name_hovered {
         app.marquee_epoch = Instant::now();
     }
     app.name_hovered = hover;
     match app.view {
-        ViewMode::List => list_zones = draw_list_body(f, rows[2], app),
+        ViewMode::List => draw_list_body(f, rows[2], app, &mut hits),
         ViewMode::Play => {
             let phase = marquee_phase(app.marquee_epoch);
-            view_hits = Some(draw_play_body(f, rows[2], app, phase));
+            draw_play_body(f, rows[2], app, phase, &mut hits);
         }
     }
     rule(f, rows[3]);
     if player_h > 0 {
-        view_hits = Some(draw_player(f, rows[4], app));
+        draw_player(f, rows[4], app, &mut hits);
     }
     draw_hints(f, rows[5], app);
 
-    app.hits.progress_bar = view_hits.map(|vh| vh.progress);
-    app.hits.song_name = view_hits.and_then(|vh| vh.name);
-    app.hits.mode_label = view_hits.and_then(|vh| vh.mode);
-    app.hits.pause_button = view_hits.and_then(|vh| vh.pause);
-    app.hits.volume_cells = view_hits.map(|vh| vh.volume_cells);
-    app.hits.playlist_tabs = list_zones.tabs;
-    app.hits.song_rows = list_zones.rows;
-
     // 浮层按绘制顺序入列：后画的在上，命中测试从最顶层往回找
-    let mut overlays = Vec::new();
     if app.show_queue && app.view == ViewMode::List && !app.queue.is_empty() {
-        overlays.extend(draw_queue_overlay(f, area, app));
+        hits.overlays.extend(draw_queue_overlay(f, area, app));
     }
-    if app.show_parts {
-        overlays.extend(draw_parts_overlay(f, area, app));
-    }
-    if app.show_add_picker {
-        overlays.extend(draw_add_picker_overlay(f, area, app));
+    hits.overlays.extend(draw_parts_overlay(f, area, app));
+    if !app.pending_add.is_empty() {
+        hits.overlays.extend(draw_add_picker_overlay(f, area, app));
     }
     if app.show_help {
-        overlays.extend(draw_help(f, area));
+        hits.overlays.extend(draw_help(f, area));
     }
     if app.show_login {
-        overlays.extend(draw_login_overlay(f, area, app));
+        hits.overlays.extend(draw_login_overlay(f, area, app));
     }
     // 右键菜单永远最顶层
-    overlays.extend(draw_context_menu(f, area, app));
-    app.hits.overlays = overlays;
+    hits.overlays.extend(draw_context_menu(f, area, app));
+    app.hits = hits;
+}
+
+/// 居中浮层的外框矩形；小于最小可读尺寸就不画。宽高由调用方按内容算好。
+fn centered_rect(area: Rect, w: u16, h: u16, min_w: u16, min_h: u16) -> Option<Rect> {
+    (w >= min_w && h >= min_h && w <= area.width && h <= area.height).then(|| Rect {
+        x: area.x + (area.width - w) / 2,
+        y: area.y + (area.height - h) / 2,
+        width: w,
+        height: h,
+    })
+}
+
+/// 浮层外框：清底 + 圆角边框 + 标题/底部提示，返回内容区。
+fn overlay_block(
+    f: &mut Frame,
+    rect: Rect,
+    title: Span<'static>,
+    footer: &'static str,
+    border: Style,
+) -> Rect {
+    f.render_widget(Clear, rect);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(border)
+        .title(title)
+        .title_bottom(Span::styled(footer, t::faint()))
+        .style(Style::default().bg(t::RAISED));
+    let inner = block.inner(rect);
+    f.render_widget(block, rect);
+    inner
 }
 
 fn rule(f: &mut Frame, area: Rect) {
@@ -264,14 +273,7 @@ fn columns(width: usize) -> Cols {
     }
 }
 
-/// 列表页主体的可点击区域：歌单标签 + 歌曲行列表。
-#[derive(Default)]
-struct ListZones {
-    tabs: Vec<(Rect, usize)>,
-    rows: Option<RowZone>,
-}
-
-fn draw_list_body(f: &mut Frame, area: Rect, app: &App) -> ListZones {
+fn draw_list_body(f: &mut Frame, area: Rect, app: &App, hits: &mut HitZones) {
     let rows = Layout::vertical([
         Constraint::Length(1), // 歌单标签行
         Constraint::Length(1), // 分隔
@@ -280,7 +282,7 @@ fn draw_list_body(f: &mut Frame, area: Rect, app: &App) -> ListZones {
     ])
     .split(area);
 
-    let tabs = draw_playlist_tabs(f, rows[0], app);
+    hits.playlist_tabs = draw_playlist_tabs(f, rows[0], app);
     rule(f, rows[1]);
 
     let searching = app.focus == FocusPane::Search && !app.search_results.is_empty();
@@ -346,14 +348,11 @@ fn draw_list_body(f: &mut Frame, area: Rect, app: &App) -> ListZones {
         );
     }
 
-    ListZones {
-        tabs,
-        rows: Some(RowZone {
-            area: list_area,
-            first_row: start,
-            len: songs.len(),
-        }),
-    }
+    hits.song_rows = Some(RowZone {
+        area: list_area,
+        first_row: start,
+        len: songs.len(),
+    });
 }
 
 /// 歌单标签行；正在看搜索结果时换成返回提示。
@@ -496,23 +495,20 @@ fn draw_queue_overlay(f: &mut Frame, area: Rect, app: &App) -> Option<OverlayZon
     if w < 20 || h < 6 {
         return None;
     }
+    // 队列浮层贴右边缘，不居中
     let rect = Rect {
         x: area.x + area.width.saturating_sub(w).saturating_sub(2),
         y: area.y + (area.height.saturating_sub(h)) / 2,
         width: w,
         height: h,
     };
-    f.render_widget(Clear, rect);
-
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(t::line())
-        .title(Span::styled(" 播放队列 ", t::bold_accent()))
-        .title_bottom(Span::styled(" Q 关闭 ", t::faint()))
-        .style(Style::default().bg(t::RAISED));
-    let inner = block.inner(rect);
-    f.render_widget(block, rect);
+    let inner = overlay_block(
+        f,
+        rect,
+        Span::styled(" 播放队列 ", t::bold_accent()),
+        " Q 关闭 ",
+        t::line(),
+    );
 
     let rows = Layout::vertical([Constraint::Min(1), Constraint::Length(2)]).split(inner);
     let view_h = rows[0].height as usize;
@@ -598,7 +594,8 @@ fn build_queue_lines(songs: &[Song], cur: usize, width: u16) -> Vec<(Line<'stati
                         ));
                     }
                     for (j, s) in (lo..hi).zip(&songs[lo..hi]) {
-                        out.push(part_queue_row(j, s, cur, hi == end, hi, width));
+                        // 窗口没到组末尾时最后一行还有后续 P，仍用 ├───
+                        out.push(part_queue_row(j, s, cur, hi == end && j + 1 == hi, width));
                     }
                     if hi < end {
                         out.push((
@@ -668,19 +665,12 @@ fn normal_queue_row(i: usize, s: &Song, cur: usize, width: u16) -> (Line<'static
     )
 }
 
-/// 分 P 子行：`├─── P2·夜曲` / 最后一行 `└─── …`。`group_fully_shown` 表示窗口已含组末尾。
-fn part_queue_row(
-    j: usize,
-    s: &Song,
-    cur: usize,
-    group_fully_shown: bool,
-    shown_end: usize,
-    width: u16,
-) -> (Line<'static>, bool) {
+/// 分 P 子行：`├─── P2·夜曲`，组里最后一行（`last`）用 `└─── `。
+fn part_queue_row(j: usize, s: &Song, cur: usize, last: bool, width: u16) -> (Line<'static>, bool) {
     let playing = j == cur;
     let (_, part) = split_part_name(&s.name);
     let label = part.unwrap_or_else(|| s.name.clone());
-    let branch = if group_fully_shown && j + 1 == shown_end {
+    let branch = if last {
         " └─── "
     } else {
         " ├─── "
@@ -721,16 +711,7 @@ fn draw_parts_overlay(f: &mut Frame, area: Rect, app: &App) -> Option<OverlayZon
     let v = app.parts.as_ref()?;
     let w = PARTS_W.min(area.width.saturating_sub(4));
     let h = ((v.parts.len() as u16) + 4).min(area.height.saturating_sub(4));
-    if w < 24 || h < 6 {
-        return None;
-    }
-    let rect = Rect {
-        x: area.x + (area.width.saturating_sub(w)) / 2,
-        y: area.y + (area.height.saturating_sub(h)) / 2,
-        width: w,
-        height: h,
-    };
-    f.render_widget(Clear, rect);
+    let rect = centered_rect(area, w, h, 24, 6)?;
 
     // 焦点在面板时边框用强调色，一眼看出 Tab 切没切过来
     let border_style = if app.parts_focused {
@@ -743,22 +724,15 @@ fn draw_parts_overlay(f: &mut Frame, area: Rect, app: &App) -> Option<OverlayZon
     } else {
         " Tab 进入面板 · p/Esc 关闭 "
     };
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(border_style)
-        .title(Span::styled(
-            format!(
-                " 分 P · {}（共 {} P） ",
-                trunc(&v.title, w.saturating_sub(16) as usize),
-                v.parts.len()
-            ),
-            t::bold_accent(),
-        ))
-        .title_bottom(Span::styled(footer, t::faint()))
-        .style(Style::default().bg(t::RAISED));
-    let inner = block.inner(rect);
-    f.render_widget(block, rect);
+    let title = Span::styled(
+        format!(
+            " 分 P · {}（共 {} P） ",
+            trunc(&v.title, w.saturating_sub(16) as usize),
+            v.parts.len()
+        ),
+        t::bold_accent(),
+    );
+    let inner = overlay_block(f, rect, title, footer, border_style);
 
     let cur = app.parts_cursor;
     let view_h = inner.height as usize;
@@ -816,16 +790,7 @@ fn draw_add_picker_overlay(f: &mut Frame, area: Rect, app: &App) -> Option<Overl
     let n = app.playlists.len();
     let w = ADD_PICKER_W.min(area.width.saturating_sub(4));
     let h = ((n as u16) + 4).min(area.height.saturating_sub(4));
-    if w < 20 || h < 6 {
-        return None;
-    }
-    let rect = Rect {
-        x: area.x + (area.width.saturating_sub(w)) / 2,
-        y: area.y + (area.height.saturating_sub(h)) / 2,
-        width: w,
-        height: h,
-    };
-    f.render_widget(Clear, rect);
+    let rect = centered_rect(area, w, h, 20, 6)?;
 
     let total = app.pending_add.len();
     let title = if total > 1 {
@@ -833,16 +798,14 @@ fn draw_add_picker_overlay(f: &mut Frame, area: Rect, app: &App) -> Option<Overl
     } else {
         " 加入歌单 ".to_string()
     };
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        // 浮层打开即持焦点，边框直接用强调色
-        .border_style(t::accent())
-        .title(Span::styled(title, t::bold_accent()))
-        .title_bottom(Span::styled(" Enter 确认 · Esc 取消 ", t::faint()))
-        .style(Style::default().bg(t::RAISED));
-    let inner = block.inner(rect);
-    f.render_widget(block, rect);
+    // 浮层打开即持焦点，边框直接用强调色
+    let inner = overlay_block(
+        f,
+        rect,
+        Span::styled(title, t::bold_accent()),
+        " Enter 确认 · Esc 取消 ",
+        t::accent(),
+    );
 
     let cur = app.add_picker_cursor;
     let view_h = inner.height as usize;
@@ -910,20 +873,14 @@ fn draw_context_menu(f: &mut Frame, area: Rect, app: &App) -> Option<OverlayZone
     if area.width < w + 2 || area.height < h + 2 {
         return None;
     }
+    // 菜单锚在鼠标按下处，不居中
     let rect = Rect {
         x: menu.anchor.0.min(area.width - w),
         y: menu.anchor.1.min(area.height - h),
         width: w,
         height: h,
     };
-    f.render_widget(Clear, rect);
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(t::accent())
-        .style(Style::default().bg(t::RAISED));
-    let inner = block.inner(rect);
-    f.render_widget(block, rect);
+    let inner = overlay_block(f, rect, Span::raw(""), "", t::accent());
     let items: Vec<ListItem> = actions
         .iter()
         .enumerate()
@@ -959,7 +916,7 @@ fn draw_context_menu(f: &mut Frame, area: Rect, app: &App) -> Option<OverlayZone
 
 // ── 播放页 ──────────────────────────────────────────────────────────────
 
-fn draw_play_body(f: &mut Frame, area: Rect, app: &App, phase: usize) -> ViewHits {
+fn draw_play_body(f: &mut Frame, area: Rect, app: &App, phase: usize, hits: &mut HitZones) {
     // 封面最多占一半宽度；由内嵌 PNG 按当前区域实时渲染，任何尺寸比例都正确。
     let art = logo::render(
         area.width / 2,
@@ -1000,35 +957,32 @@ fn draw_play_body(f: &mut Frame, area: Rect, app: &App, phase: usize) -> ViewHit
     }
     f.render_widget(Paragraph::new(lines), cols[2]);
     // 和渲染共用 cols[2] 原点 + 行内偏移，命中区不会和显示错位
-    ViewHits {
-        progress: Rect {
-            x: cols[2].x + progress_bar_col(app.snap.time_pos),
-            y: cols[2].y + zones.prog_line as u16,
-            width: zones.bar_w as u16,
-            height: 1,
-        },
-        pause: None,
-        volume_cells: Rect {
-            x: cols[2].x + zones.vol_col as u16,
-            y: cols[2].y + zones.vol_line as u16,
-            width: VOL_CELLS as u16,
-            height: 1,
-        },
-        // 歌名悬浮区：跳过行首 2 格缩进，宽度以右栏实际渲染宽为上限
-        name: Some(Rect {
-            x: cols[2].x + 2,
-            y: cols[2].y + zones.name_line as u16,
-            width: (inner as u16).min(cols[2].width.saturating_sub(2)),
-            height: 1,
-        }),
-        // 模式标签与音量格同行
-        mode: Some(Rect {
-            x: cols[2].x + zones.mode_col as u16,
-            y: cols[2].y + zones.vol_line as u16,
-            width: str_width(&format!("模式 {}", app.queue.mode.label())) as u16,
-            height: 1,
-        }),
-    }
+    hits.progress_bar = Some(Rect {
+        x: cols[2].x + progress_bar_col(app.snap.time_pos),
+        y: cols[2].y + zones.prog_line as u16,
+        width: zones.bar_w as u16,
+        height: 1,
+    });
+    hits.volume_cells = Some(Rect {
+        x: cols[2].x + zones.vol_col as u16,
+        y: cols[2].y + zones.vol_line as u16,
+        width: VOL_CELLS as u16,
+        height: 1,
+    });
+    // 歌名悬浮区：跳过行首 2 格缩进，宽度以右栏实际渲染宽为上限
+    hits.song_name = Some(Rect {
+        x: cols[2].x + 2,
+        y: cols[2].y + zones.name_line as u16,
+        width: (inner as u16).min(cols[2].width.saturating_sub(2)),
+        height: 1,
+    });
+    // 模式标签与音量格同行
+    hits.mode_label = Some(Rect {
+        x: cols[2].x + zones.mode_col as u16,
+        y: cols[2].y + zones.vol_line as u16,
+        width: str_width(&format!("模式 {}", app.queue.mode.label())) as u16,
+        height: 1,
+    });
 }
 
 fn draw_cover(f: &mut Frame, area: Rect, art: &[String]) {
@@ -1133,7 +1087,7 @@ fn now_playing_lines(
     prog.extend(progress_spans(app.snap.time_pos, app.snap.duration, bar_w));
     let prog_line = lines.len();
     lines.push(Line::from(prog));
-    let (vol_spans, vol_cells_col) = volume_spans(app.snap.volume);
+    let vol_spans = volume_spans(app.snap.volume);
     // 模式标签在音量行里的起点：2 格缩进 + 音量部分总宽 + 6 格间隔
     let mode_col = 2 + vol_spans.iter().map(|s| s.width()).sum::<usize>() + 6;
     let mut vol = vec![Span::raw("  ")];
@@ -1174,7 +1128,7 @@ fn now_playing_lines(
             prog_line: pad + prog_line,
             bar_w,
             vol_line: pad + vol_line,
-            vol_col: 2 + vol_cells_col,
+            vol_col: 2 + str_width(VOL_LABEL),
             mode_col,
         },
     )
@@ -1217,7 +1171,7 @@ fn lyric_lines(app: &App, n: usize, width: usize) -> Vec<Line<'static>> {
 
 // ── 播放条（仅列表页）───────────────────────────────────────────────────
 
-fn draw_player(f: &mut Frame, area: Rect, app: &App) -> ViewHits {
+fn draw_player(f: &mut Frame, area: Rect, app: &App, hits: &mut HitZones) {
     f.render_widget(Block::default().style(t::player_strip()), area);
     let rows = Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).split(area);
 
@@ -1261,7 +1215,7 @@ fn draw_player(f: &mut Frame, area: Rect, app: &App) -> ViewHits {
 
     // 进度 ─ 音量 ─ 模式
     let mode = format!("   模式 {}  ", app.queue.mode.label());
-    let (vol, vol_cells_col) = volume_spans(app.snap.volume);
+    let vol = volume_spans(app.snap.volume);
     let vol_w: usize = vol.iter().map(|s| s.width()).sum();
     let bar_w = (rows[1].width as usize).saturating_sub(1 + 12 + 4 + vol_w + str_width(&mode));
 
@@ -1269,8 +1223,9 @@ fn draw_player(f: &mut Frame, area: Rect, app: &App) -> ViewHits {
     spans.extend(progress_spans(app.snap.time_pos, app.snap.duration, bar_w));
     spans.push(Span::raw("    "));
     // 音量格起点 = 已排 span 的实际宽度 + 标签宽，超长时长也不会错位
-    let vol_x =
-        rows[1].x + spans.iter().map(|s| s.width()).sum::<usize>() as u16 + vol_cells_col as u16;
+    let vol_x = rows[1].x
+        + spans.iter().map(|s| s.width()).sum::<usize>() as u16
+        + str_width(VOL_LABEL) as u16;
     spans.extend(vol);
     // 模式标签起点 = 已排 span 的实际宽度（点击循环切换 / 右键弹模式菜单）
     let mode_x = rows[1].x + spans.iter().map(|s| s.width()).sum::<usize>() as u16;
@@ -1280,33 +1235,30 @@ fn draw_player(f: &mut Frame, area: Rect, app: &App) -> ViewHits {
         Paragraph::new(Line::from(spans)).style(t::player_strip()),
         rows[1],
     );
-    ViewHits {
-        progress: Rect {
-            x: rows[1].x + progress_bar_col(app.snap.time_pos),
-            y: rows[1].y,
-            width: bar_w as u16,
-            height: 1,
-        },
-        pause: Some(Rect {
-            x: rows[0].x,
-            y: rows[0].y,
-            width: str_width(pause_icon(app.snap.paused)) as u16,
-            height: 1,
-        }),
-        volume_cells: Rect {
-            x: vol_x,
-            y: rows[1].y,
-            width: VOL_CELLS as u16,
-            height: 1,
-        },
-        name: None,
-        mode: Some(Rect {
-            x: mode_x,
-            y: rows[1].y,
-            width: mode_w,
-            height: 1,
-        }),
-    }
+    hits.progress_bar = Some(Rect {
+        x: rows[1].x + progress_bar_col(app.snap.time_pos),
+        y: rows[1].y,
+        width: bar_w as u16,
+        height: 1,
+    });
+    hits.pause_button = Some(Rect {
+        x: rows[0].x,
+        y: rows[0].y,
+        width: str_width(pause_icon(app.snap.paused)) as u16,
+        height: 1,
+    });
+    hits.volume_cells = Some(Rect {
+        x: vol_x,
+        y: rows[1].y,
+        width: VOL_CELLS as u16,
+        height: 1,
+    });
+    hits.mode_label = Some(Rect {
+        x: mode_x,
+        y: rows[1].y,
+        width: mode_w,
+        height: 1,
+    });
 }
 
 /// 底部播放条的暂停/继续按钮字符（也是唯一的可点击暂停按钮）。
@@ -1345,10 +1297,8 @@ fn progress_spans(pos: f64, dur: f64, bar_w: usize) -> Vec<Span<'static>> {
 /// `音量 ▊▊▊▊▊▊░░░░  65%`，宽度恒定。
 /// `None` 表示 mpv 还没初始化音频输出（首次播放前 `ao-volume` 不存在），
 /// 这时显示 `--` 而不是编一个数出来 —— 显示一个跟系统对不上的数字正是原来的毛病。
-/// 返回值带音量格（▊/░ 部分）在行内的起始列，供鼠标命中测试。
-fn volume_spans(volume: Option<f64>) -> (Vec<Span<'static>>, usize) {
-    let mut spans = vec![Span::styled("音量 ", t::faint())];
-    let cells_col = spans[0].width();
+fn volume_spans(volume: Option<f64>) -> Vec<Span<'static>> {
+    let mut spans = vec![Span::styled(VOL_LABEL, t::faint())];
     match volume {
         Some(v) => {
             let on = ((v / 100.0) * VOL_CELLS as f64)
@@ -1363,7 +1313,7 @@ fn volume_spans(volume: Option<f64>) -> (Vec<Span<'static>>, usize) {
             spans.push(Span::styled("   --", t::faint()));
         }
     }
-    (spans, cells_col)
+    spans
 }
 
 // ── 登录状态浮层（L 打开 / L 或 Esc 关闭）────────────────────────────────
@@ -1373,26 +1323,14 @@ fn volume_spans(volume: Option<f64>) -> (Vec<Span<'static>>, usize) {
 fn draw_login_overlay(f: &mut Frame, area: Rect, app: &App) -> Option<OverlayZone> {
     let w = 60.min(area.width.saturating_sub(4));
     let h = 14.min(area.height.saturating_sub(2));
-    if w < 24 || h < 8 {
-        return None;
-    }
-    let rect = Rect {
-        x: area.x + (area.width - w) / 2,
-        y: area.y + (area.height - h) / 2,
-        width: w,
-        height: h,
-    };
-    f.render_widget(Clear, rect);
-
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(t::line())
-        .title(Span::styled(" 登录状态 ", t::bold_accent()))
-        .title_bottom(Span::styled(" L 或 Esc 关闭 ", t::faint()))
-        .style(Style::default().bg(t::RAISED));
-    let inner = block.inner(rect);
-    f.render_widget(block, rect);
+    let rect = centered_rect(area, w, h, 24, 8)?;
+    let inner = overlay_block(
+        f,
+        rect,
+        Span::styled(" 登录状态 ", t::bold_accent()),
+        " L 或 Esc 关闭 ",
+        t::line(),
+    );
 
     let mut lines: Vec<Line> = vec![Line::raw("")];
     if app.login_infos.is_empty() {
@@ -1494,13 +1432,7 @@ fn fmt_date(unix_secs: i64) -> String {
 fn draw_help(f: &mut Frame, area: Rect) -> Option<OverlayZone> {
     let w = 64.min(area.width.saturating_sub(4));
     let h = 21.min(area.height.saturating_sub(2));
-    let rect = Rect {
-        x: area.x + (area.width - w) / 2,
-        y: area.y + (area.height - h) / 2,
-        width: w,
-        height: h,
-    };
-    f.render_widget(Clear, rect);
+    let rect = centered_rect(area, w, h, 0, 0)?;
 
     let rows: [(&str, &str, &str, &str); 12] = [
         ("j / k", "上下移动", "/", "搜索三平台"),
@@ -1536,14 +1468,14 @@ fn draw_help(f: &mut Frame, area: Rect) -> Option<OverlayZone> {
             Span::styled(d2.to_string(), t::dim()),
         ]));
     }
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(t::line())
-        .title(Span::styled(" 快捷键 ", t::bold_accent()))
-        .title_bottom(Span::styled(" ? 或 Esc 关闭 ", t::faint()))
-        .style(Style::default().bg(t::RAISED));
-    f.render_widget(Paragraph::new(lines).block(block), rect);
+    let inner = overlay_block(
+        f,
+        rect,
+        Span::styled(" 快捷键 ", t::bold_accent()),
+        " ? 或 Esc 关闭 ",
+        t::line(),
+    );
+    f.render_widget(Paragraph::new(lines), inner);
     Some(OverlayZone {
         kind: OverlayKind::Help,
         rect,
@@ -1772,11 +1704,9 @@ mod tests {
             login_infos: Vec::new(),
             login_task: None,
             show_help: false,
-            show_parts: false,
             parts: None,
             parts_cursor: 0,
             parts_focused: false,
-            show_add_picker: false,
             add_picker_cursor: 0,
             pending_add: Vec::new(),
             quality: Quality::Exhigh,
@@ -1911,7 +1841,6 @@ mod tests {
     fn parts_overlay_renders_and_lists_titles() {
         use crate::api::{VideoPart, VideoParts};
         let mut app = demo_app();
-        app.show_parts = true;
         app.parts_focused = true;
         app.parts_cursor = 1;
         app.parts = Some(VideoParts {
@@ -1945,7 +1874,6 @@ mod tests {
     #[test]
     fn add_picker_overlay_renders_and_lists_playlists() {
         let mut app = demo_app();
-        app.show_add_picker = true;
         app.add_picker_cursor = 1;
         app.pending_add = vec![song("搜索命中", Platform::Qq)];
         for (w, h) in [(120u16, 34u16), (80, 24), (40, 10)] {
@@ -2117,7 +2045,6 @@ mod tests {
         }
         assert_eq!(marquee(name, 8, 0), "周杰伦最");
         assert_eq!(marquee(name, 8, 8), "长的电影");
-        // 越过结尾绕回开头：影 + 4 格间隔 + 周杰
         // 越过结尾绕回开头：影 + 4 格间隔 + 周
         assert_eq!(marquee(name, 8, 14), "影    周");
         // 左边界切进宽字符中间时补空格，右边界放不下的宽字符也补空格
@@ -2234,8 +2161,8 @@ mod tests {
 
     #[test]
     fn volume_gauge_is_constant_width_and_none_shows_dashes() {
-        let (some, _) = volume_spans(Some(65.0));
-        let (none, _) = volume_spans(None);
+        let some = volume_spans(Some(65.0));
+        let none = volume_spans(None);
         assert_eq!(width_of(&some), width_of(&none));
         let filled = some
             .iter()
@@ -2249,10 +2176,12 @@ mod tests {
 
     #[test]
     fn volume_gauge_endpoints() {
-        let (zero, _) = volume_spans(Some(0.0));
-        let zero: String = zero.iter().map(|s| s.content.as_ref()).collect();
+        let zero: String = volume_spans(Some(0.0))
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect();
         assert!(!zero.contains('▊'));
-        let (full, _) = volume_spans(Some(100.0));
+        let full = volume_spans(Some(100.0));
         let filled = full
             .iter()
             .map(|s| s.content.matches('▊').count())
