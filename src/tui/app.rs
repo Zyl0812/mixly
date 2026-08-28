@@ -55,6 +55,63 @@ impl ViewMode {
     }
 }
 
+/// 可滚动行列表的命中区：屏幕区域 + 可视首行的数据下标 + 数据总长。
+#[derive(Debug, Clone, Copy)]
+pub struct RowZone {
+    pub area: Rect,
+    /// 可视区首行对应的数据下标（滚动窗口偏移，渲染时的 window_start）
+    pub first_row: usize,
+    /// 数据总行数（点击超出末行的空白区不算命中）
+    pub len: usize,
+}
+
+impl RowZone {
+    /// 命中则返回对应的数据下标
+    pub fn index_at(&self, x: u16, y: u16) -> Option<usize> {
+        if !point_in_rect(self.area, x, y) {
+            return None;
+        }
+        let idx = self.first_row + (y - self.area.y) as usize;
+        (idx < self.len).then_some(idx)
+    }
+}
+
+/// 浮层种类（点外部关闭时的分支依据）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OverlayKind {
+    Queue,
+    Parts,
+    AddPicker,
+    Help,
+    Login,
+}
+
+/// 打开中的浮层：整体矩形（点外部关闭）+ 可选的行列表区
+#[derive(Debug, Clone, Copy)]
+pub struct OverlayZone {
+    pub kind: OverlayKind,
+    pub rect: Rect,
+    pub rows: Option<RowZone>,
+}
+
+/// 鼠标可点区域：渲染层每帧重写，事件层做命中测试。
+/// 播放页没有 ▶/⏸ 按钮（那个在列表页底部播放条里），对应字段为 None。
+#[derive(Debug, Default, Clone)]
+pub struct HitZones {
+    /// 进度条：点击/拖拽 seek
+    pub progress_bar: Option<Rect>,
+    /// ▶/⏸ 按钮：点击暂停/继续（仅列表页播放条）
+    pub pause_button: Option<Rect>,
+    /// 音量格：点击调音量
+    pub volume_cells: Option<Rect>,
+    /// 歌单标签：区域 → 歌单下标（仅列表页、非搜索态）
+    pub playlist_tabs: Vec<(Rect, usize)>,
+    /// 主列表行区（歌单歌曲 / 搜索结果）：单击选中、双击播放、滚轮
+    pub song_rows: Option<RowZone>,
+    /// 打开中的浮层，按绘制顺序（后者在上）。命中测试从最顶层往回找
+    pub overlays: Vec<OverlayZone>,
+}
+
 pub struct App {
     pub playlists: Vec<Playlist>,
     pub playlist_cursor: usize,
@@ -72,8 +129,12 @@ pub struct App {
     pub error: Option<String>,
     /// v 切换：列表 ⇄ 播放页
     pub view: ViewMode,
-    /// 当前帧进度条的屏幕区域（渲染时每帧重写），鼠标点击 seek 的命中区
-    pub hit_progress: Option<Rect>,
+    /// 当前帧的鼠标可点区域（渲染时每帧重写）
+    pub hits: HitZones,
+    /// 双击判定：上一次左键按下的位置与时刻
+    pub last_click: Option<(u16, u16, Instant)>,
+    /// 拖拽 seek：Some = 正按在进度条上拖动（值为上次实际 seek 的时刻，用于节流）
+    pub drag_seek: Option<Instant>,
     /// b 切换：播放页封面用纯 ASCII 渲染（块字符错位时的回退），默认 Unicode
     pub logo_ascii: bool,
     /// Q 切换：播放队列浮层（方案 C 把常驻队列列换成了按需浮层）
@@ -149,7 +210,9 @@ pub async fn run_tui(deps: TuiDeps) -> Result<()> {
         proxy_active: deps.proxy.as_url().is_some(),
         error: None,
         view: ViewMode::List,
-        hit_progress: None,
+        hits: HitZones::default(),
+        last_click: None,
+        drag_seek: None,
         logo_ascii: false,
         show_queue: false,
         show_login: false,
@@ -303,6 +366,7 @@ async fn run_loop(
             match ev {
                 AppEvent::Quit => break,
                 AppEvent::Escape | AppEvent::ToggleHelp => app.show_help = false,
+                AppEvent::MouseDown { x, y } => handle_mouse_down(app, deps, x, y).await,
                 _ => {}
             }
             continue;
@@ -327,6 +391,8 @@ async fn run_loop(
                     }
                 }
                 AppEvent::Enter => confirm_add_picker(app, deps),
+                AppEvent::MouseDown { x, y } => handle_mouse_down(app, deps, x, y).await,
+                AppEvent::MouseWheel { x, y, lines } => handle_wheel(app, x, y, lines),
                 _ => {}
             }
             if let Some(err) = app.error.take() {
@@ -340,6 +406,7 @@ async fn run_loop(
             match ev {
                 AppEvent::Quit => break,
                 AppEvent::Escape | AppEvent::ToggleLogin => app.show_login = false,
+                AppEvent::MouseDown { x, y } => handle_mouse_down(app, deps, x, y).await,
                 _ => {}
             }
             continue;
@@ -457,68 +524,9 @@ async fn run_loop(
             }
             AppEvent::Enter => {
                 if app.show_parts && app.parts_focused {
-                    // 焦点在分 P 面板：从选中的 P 开始往后顺序连播
-                    if let Some(v) = app.parts.clone() {
-                        if app.parts_cursor < v.parts.len() {
-                            let songs: Vec<Song> = v.parts[app.parts_cursor..]
-                                .iter()
-                                .map(|p| bilibili_part_song(&v, p))
-                                .collect();
-                            let from = v.parts[app.parts_cursor].page;
-                            let remain = songs.len();
-                            app.queue = PlayQueue::from_songs(songs);
-                            close_parts(app);
-                            app.status_message =
-                                format!("从 P{from} 开始连播（还剩 {remain} P）");
-                            if let Err(e) = load_current(app, deps).await {
-                                app.error = Some(e.to_string());
-                            }
-                        }
-                    }
+                    play_selected_part(app, deps).await;
                 } else {
-                    match app.focus {
-                        FocusPane::Songs => {
-                            // 歌单播放：选中的 B 站多 P 视频就地展开为全部 P，从 P1 播起，
-                            // 播完继续歌单后续曲目
-                            let pl_songs = app
-                                .playlists
-                                .get(app.playlist_cursor)
-                                .map(|pl| pl.songs.clone());
-                            if let Some(mut songs) = pl_songs {
-                                if let Some(sel) = songs.get(app.song_cursor).cloned() {
-                                    let expanded = expand_bilibili_parts(&deps.api, sel).await;
-                                    if let Some(parts) = expanded {
-                                        app.status_message =
-                                            format!("多 P 视频：已展开 {} P 连播", parts.len());
-                                        songs.splice(app.song_cursor..app.song_cursor + 1, parts);
-                                    }
-                                }
-                                app.queue = PlayQueue::from_songs(songs);
-                                app.queue.jump(app.song_cursor);
-                                if let Err(e) = load_current(app, deps).await {
-                                    app.error = Some(e.to_string());
-                                }
-                            }
-                        }
-                        FocusPane::Search => {
-                            if let Some(song) =
-                                app.search_results.get(app.search_cursor).cloned()
-                            {
-                                // B 站多 P 视频：默认按 P 顺序从第一个开始连播
-                                let songs = expand_bilibili_parts(&deps.api, song.clone())
-                                    .await
-                                    .unwrap_or_else(|| vec![song]);
-                                if songs.len() > 1 {
-                                    app.status_message =
-                                        format!("多 P 视频：共 {} P，按顺序连播", songs.len());
-                                }
-                                app.queue = PlayQueue::from_songs(songs);
-                                if let Err(e) = load_current(app, deps).await {
-                                    app.error = Some(e.to_string());
-                                }
-                            }
-                        }
-                    }
+                    play_selected(app, deps).await;
                 }
             }
             AppEvent::Space => {
@@ -583,7 +591,23 @@ async fn run_loop(
                 let player = deps.player.lock().await;
                 let _ = player.seek_relative(-5.0).await;
             }
-            AppEvent::MouseDown { x, y } => seek_from_click(app, deps, x, y).await,
+            AppEvent::MouseDown { x, y } => handle_mouse_down(app, deps, x, y).await,
+            AppEvent::MouseDrag { x, .. } => {
+                // 按住进度条拖动：节流 seek（y 可能拖出条所在行，照常跟手）
+                if let Some(last) = app.drag_seek {
+                    if last.elapsed() >= DRAG_SEEK_INTERVAL {
+                        app.drag_seek = Some(Instant::now());
+                        drag_seek_to(app, deps, x).await;
+                    }
+                }
+            }
+            AppEvent::MouseUp { x, .. } => {
+                // 松手落锤：补一次精确 seek 并退出拖拽态
+                if app.drag_seek.take().is_some() {
+                    drag_seek_to(app, deps, x).await;
+                }
+            }
+            AppEvent::MouseWheel { x, y, lines } => handle_wheel(app, x, y, lines),
             AppEvent::CycleMode => {
                 app.queue.cycle_mode();
                 app.status_message = format!("模式: {}", app.queue.mode.label());
@@ -761,29 +785,327 @@ async fn nudge_volume(app: &mut App, deps: &TuiDeps, delta: f64) {
     }
 }
 
-/// 命中则返回落点比例 [0,1]；条外（其它行 / 条左右 / 零宽）返回 None。
-fn click_seek_ratio(bar: Rect, x: u16, y: u16) -> Option<f64> {
-    if bar.width == 0 || y != bar.y || x < bar.x || x >= bar.x + bar.width {
-        return None;
-    }
-    Some(((x - bar.x) as f64 / bar.width as f64).clamp(0.0, 1.0))
+/// 命中矩形（含多行区域）则返回 true。
+fn point_in_rect(r: Rect, x: u16, y: u16) -> bool {
+    r.width > 0
+        && r.height > 0
+        && x >= r.x
+        && x < r.x + r.width
+        && y >= r.y
+        && y < r.y + r.height
 }
 
-/// 鼠标点击进度条：按落点比例 seek 到绝对位置。命中区由渲染层每帧记录，
-/// 点击换算和显示用的是同一个 Rect，落点不会和 ● 把手错位。
-async fn seek_from_click(app: &mut App, deps: &TuiDeps, x: u16, y: u16) {
-    let Some(bar) = app.hit_progress else {
+/// 命中则返回落点比例 [0,1]；条外返回 None。
+fn click_seek_ratio(bar: Rect, x: u16, y: u16) -> Option<f64> {
+    point_in_rect(bar, x, y).then(|| ((x - bar.x) as f64 / bar.width as f64).clamp(0.0, 1.0))
+}
+
+/// 命中音量格则返回目标音量（0-100）：点到第 i 格视为「填满到第 i 格」。
+fn click_volume(cells: Rect, x: u16, y: u16) -> Option<f64> {
+    if !point_in_rect(cells, x, y) {
+        return None;
+    }
+    let i = (x - cells.x) as f64;
+    Some(((i + 1.0) / cells.width as f64 * 100.0).clamp(0.0, 100.0))
+}
+
+/// 光标移动 delta 行并夹在 [0, len) 内；len 为 0 时归 0。
+fn clamp_move(cur: usize, delta: i32, len: usize) -> usize {
+    (cur as i32 + delta).clamp(0, len.saturating_sub(1) as i32) as usize
+}
+
+/// 双击判定窗口：同一格 400ms 内第二次按下算双击。
+const DOUBLE_CLICK_MS: u128 = 400;
+/// 拖拽 seek 的最小间隔，避免刷爆 mpv IPC。
+const DRAG_SEEK_INTERVAL: Duration = Duration::from_millis(150);
+
+/// 鼠标左键分发。顺序：浮层（最顶层优先；有浮层但没点中任何一个 = 点外部，
+/// 关闭最顶层浮层，点击不穿透）→ ▶/⏸ → 音量格 → 进度条（按下即 seek 并进拖拽态）
+/// → 歌单标签 → 主列表（单击选中、双击播放）。
+async fn handle_mouse_down(app: &mut App, deps: &TuiDeps, x: u16, y: u16) {
+    let now = Instant::now();
+    let double = app
+        .last_click
+        .map(|(lx, ly, at)| {
+            lx == x && ly == y && now.duration_since(at).as_millis() <= DOUBLE_CLICK_MS
+        })
+        .unwrap_or(false);
+    app.last_click = Some((x, y, now));
+
+    if let Some(top) = app.hits.overlays.last().copied() {
+        let hit = app
+            .hits
+            .overlays
+            .iter()
+            .rev()
+            .find(|z| point_in_rect(z.rect, x, y))
+            .copied();
+        match hit {
+            Some(zone) => handle_overlay_click(app, deps, zone, x, y, double).await,
+            None => close_overlay(app, top.kind),
+        }
+        return;
+    }
+
+    if let Some(btn) = app.hits.pause_button {
+        if point_in_rect(btn, x, y) {
+            let player = deps.player.lock().await;
+            let _ = player.toggle_pause().await;
+            return;
+        }
+    }
+    if let Some(cells) = app.hits.volume_cells {
+        if let Some(vol) = click_volume(cells, x, y) {
+            set_volume_from_click(app, deps, vol).await;
+            return;
+        }
+    }
+    if seek_from_click(app, deps, x, y).await {
+        // 按下落在进度条上：进入拖拽态，后续 Drag/Up 继续 seek
+        app.drag_seek = Some(Instant::now());
+        return;
+    }
+    for i in 0..app.hits.playlist_tabs.len() {
+        let (rect, idx) = app.hits.playlist_tabs[i];
+        if point_in_rect(rect, x, y) {
+            select_playlist(app, idx);
+            return;
+        }
+    }
+    if let Some(zone) = app.hits.song_rows {
+        if let Some(idx) = zone.index_at(x, y) {
+            click_song_row(app, deps, idx, double).await;
+        }
+    }
+}
+
+/// 浮层内的点击：行区单击选中，双击确认（分 P = 播放该 P，歌单选择 = 确认加入）。
+async fn handle_overlay_click(
+    app: &mut App,
+    deps: &TuiDeps,
+    zone: OverlayZone,
+    x: u16,
+    y: u16,
+    double: bool,
+) {
+    let Some(rows) = zone.rows else {
         return;
     };
-    let Some(ratio) = click_seek_ratio(bar, x, y) else {
+    let Some(idx) = rows.index_at(x, y) else {
         return;
+    };
+    match zone.kind {
+        OverlayKind::Parts => {
+            app.parts_cursor = idx;
+            app.parts_focused = true;
+            if double {
+                play_selected_part(app, deps).await;
+            }
+        }
+        OverlayKind::AddPicker => {
+            app.add_picker_cursor = idx;
+            if double {
+                confirm_add_picker(app, deps);
+            }
+        }
+        // 队列/帮助/登录浮层没有可点行
+        OverlayKind::Queue | OverlayKind::Help | OverlayKind::Login => {}
+    }
+}
+
+/// 点击落在最顶层浮层之外：关闭它，这次点击不穿透到底层。
+fn close_overlay(app: &mut App, kind: OverlayKind) {
+    match kind {
+        OverlayKind::Queue => app.show_queue = false,
+        OverlayKind::Parts => close_parts(app),
+        OverlayKind::AddPicker => {
+            close_add_picker(app);
+            app.status_message = "已取消加入歌单".into();
+        }
+        OverlayKind::Help => app.show_help = false,
+        OverlayKind::Login => app.show_login = false,
+    }
+}
+
+/// 滚轮按位置路由：浮层内滚浮层列表，否则滚主列表（跟随当前焦点）。
+fn handle_wheel(app: &mut App, x: u16, y: u16, lines: i32) {
+    let hit = app
+        .hits
+        .overlays
+        .iter()
+        .rev()
+        .find(|z| point_in_rect(z.rect, x, y))
+        .copied();
+    if let Some(zone) = hit {
+        match zone.kind {
+            OverlayKind::Parts => {
+                app.parts_focused = true;
+                let len = zone.rows.map(|r| r.len).unwrap_or(0);
+                app.parts_cursor = clamp_move(app.parts_cursor, lines, len);
+            }
+            OverlayKind::AddPicker => {
+                app.add_picker_cursor = clamp_move(app.add_picker_cursor, lines, app.playlists.len());
+            }
+            OverlayKind::Queue | OverlayKind::Help | OverlayKind::Login => {}
+        }
+        return;
+    }
+    match app.focus {
+        FocusPane::Songs => {
+            let len = app
+                .playlists
+                .get(app.playlist_cursor)
+                .map(|p| p.songs.len())
+                .unwrap_or(0);
+            app.song_cursor = clamp_move(app.song_cursor, lines, len);
+        }
+        FocusPane::Search => {
+            app.search_cursor = clamp_move(app.search_cursor, lines, app.search_results.len());
+        }
+    }
+}
+
+/// 点击歌单标签：等价于 Tab 切到该歌单。
+fn select_playlist(app: &mut App, idx: usize) {
+    if idx >= app.playlists.len() {
+        return;
+    }
+    app.playlist_cursor = idx;
+    app.song_cursor = 0;
+    app.search_results.clear();
+    app.search_cursor = 0;
+    app.focus = FocusPane::Songs;
+    app.view = ViewMode::List;
+}
+
+/// 单击主列表行：光标就位；双击：播放（等价 Enter）。
+async fn click_song_row(app: &mut App, deps: &TuiDeps, idx: usize, double: bool) {
+    let searching = app.focus == FocusPane::Search && !app.search_results.is_empty();
+    if searching {
+        app.search_cursor = idx;
+    } else {
+        app.song_cursor = idx;
+    }
+    if double {
+        play_selected(app, deps).await;
+    }
+}
+
+/// 播放分 P 面板中选中的 P 及其后续（Enter 与双击共用）：从该 P 开始顺序连播。
+async fn play_selected_part(app: &mut App, deps: &TuiDeps) {
+    let Some(v) = app.parts.clone() else {
+        return;
+    };
+    if app.parts_cursor >= v.parts.len() {
+        return;
+    }
+    let songs: Vec<Song> = v.parts[app.parts_cursor..]
+        .iter()
+        .map(|p| bilibili_part_song(&v, p))
+        .collect();
+    let from = v.parts[app.parts_cursor].page;
+    let remain = songs.len();
+    app.queue = PlayQueue::from_songs(songs);
+    close_parts(app);
+    app.status_message = format!("从 P{from} 开始连播（还剩 {remain} P）");
+    if let Err(e) = load_current(app, deps).await {
+        app.error = Some(e.to_string());
+    }
+}
+
+/// 播放主列表当前选中（Enter 与双击共用）：歌单整单排队 / 搜索结果单曲（多 P 展开）。
+async fn play_selected(app: &mut App, deps: &TuiDeps) {
+    match app.focus {
+        FocusPane::Songs => {
+            // 歌单播放：选中的 B 站多 P 视频就地展开为全部 P，从 P1 播起，
+            // 播完继续歌单后续曲目
+            let pl_songs = app
+                .playlists
+                .get(app.playlist_cursor)
+                .map(|pl| pl.songs.clone());
+            if let Some(mut songs) = pl_songs {
+                if let Some(sel) = songs.get(app.song_cursor).cloned() {
+                    let expanded = expand_bilibili_parts(&deps.api, sel).await;
+                    if let Some(parts) = expanded {
+                        app.status_message = format!("多 P 视频：已展开 {} P 连播", parts.len());
+                        songs.splice(app.song_cursor..app.song_cursor + 1, parts);
+                    }
+                }
+                app.queue = PlayQueue::from_songs(songs);
+                app.queue.jump(app.song_cursor);
+                if let Err(e) = load_current(app, deps).await {
+                    app.error = Some(e.to_string());
+                }
+            }
+        }
+        FocusPane::Search => {
+            if let Some(song) = app.search_results.get(app.search_cursor).cloned() {
+                // B 站多 P 视频：默认按 P 顺序从第一个开始连播
+                let songs = expand_bilibili_parts(&deps.api, song.clone())
+                    .await
+                    .unwrap_or_else(|| vec![song]);
+                if songs.len() > 1 {
+                    app.status_message = format!("多 P 视频：共 {} P，按顺序连播", songs.len());
+                }
+                app.queue = PlayQueue::from_songs(songs);
+                if let Err(e) = load_current(app, deps).await {
+                    app.error = Some(e.to_string());
+                }
+            }
+        }
+    }
+}
+
+/// 点击音量格：直接设到目标音量。AO 未初始化（未播过歌）时音量未知，不编数。
+async fn set_volume_from_click(app: &mut App, deps: &TuiDeps, vol: f64) {
+    if app.snap.volume.is_none() {
+        app.status_message = "先放一首歌才能调音量".into();
+        return;
+    }
+    let player = deps.player.lock().await;
+    match player.set_volume(vol).await {
+        Ok(()) => {
+            // 立即对齐本地快照，下一帧音量格就亮到位
+            app.snap.volume = Some(vol);
+            app.status_message = format!("音量 {vol:.0}%");
+        }
+        Err(e) => app.error = Some(format!("音量设置失败: {e}")),
+    }
+}
+
+/// 鼠标点击进度条：按落点比例 seek。返回是否真的 seek 了（决定是否进入拖拽态）。
+/// 命中区由渲染层每帧记录，点击换算和显示用的是同一个 Rect，落点不会和 ● 把手错位。
+async fn seek_from_click(app: &mut App, deps: &TuiDeps, x: u16, y: u16) -> bool {
+    let Some(bar) = app.hits.progress_bar else {
+        return false;
+    };
+    let Some(ratio) = click_seek_ratio(bar, x, y) else {
+        return false;
     };
     let dur = app.snap.duration;
     if !dur.is_finite() || dur <= 0.0 {
         app.status_message = "时长未知，无法跳转".into();
+        return false;
+    }
+    seek_absolute_to(app, deps, ratio * dur).await;
+    true
+}
+
+/// 拖拽中的 seek：只看 x（拖出条所在行也算跟手），由调用方按 DRAG_SEEK_INTERVAL 节流。
+async fn drag_seek_to(app: &mut App, deps: &TuiDeps, x: u16) {
+    let Some(bar) = app.hits.progress_bar else {
+        return;
+    };
+    let dur = app.snap.duration;
+    if bar.width == 0 || !dur.is_finite() || dur <= 0.0 {
         return;
     }
-    let target = ratio * dur;
+    let ratio = ((x.saturating_sub(bar.x)) as f64 / bar.width as f64).clamp(0.0, 1.0);
+    seek_absolute_to(app, deps, ratio * dur).await;
+}
+
+/// seek 到绝对位置并把快照/歌词/卡顿看门狗立刻对齐到落点，不等下一轮 200ms 轮询。
+async fn seek_absolute_to(app: &mut App, deps: &TuiDeps, target: f64) {
     {
         let player = deps.player.lock().await;
         if let Err(e) = player.seek_absolute(target).await {
@@ -791,7 +1113,6 @@ async fn seek_from_click(app: &mut App, deps: &TuiDeps, x: u16, y: u16) {
             return;
         }
     }
-    // 立刻把快照、歌词与卡顿看门狗对齐到落点，不用等下一轮 200ms 轮询
     app.snap.time_pos = target;
     app.lyrics.update_index(target);
     app.last_progress_pos = target;
@@ -945,6 +1266,53 @@ async fn load_current(app: &mut App, deps: &TuiDeps) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn row_zone_maps_screen_row_to_data_index() {
+        // 可视区从数据下标 7 开始：点屏幕第 3 行 = 数据第 10 行
+        let zone = RowZone {
+            area: Rect::new(0, 4, 100, 10),
+            first_row: 7,
+            len: 20,
+        };
+        assert_eq!(zone.index_at(50, 4), Some(7));
+        assert_eq!(zone.index_at(50, 7), Some(10));
+        // 超出末行（数据只有 20 行）、区域外、零宽都不算命中
+        assert_eq!(zone.index_at(50, 4 + 13), None);
+        assert_eq!(zone.index_at(50, 3), None);
+        assert_eq!(zone.index_at(100, 4), None);
+        assert_eq!(
+            RowZone {
+                area: Rect::new(0, 4, 0, 10),
+                first_row: 0,
+                len: 5,
+            }
+            .index_at(0, 4),
+            None
+        );
+    }
+
+    #[test]
+    fn clamp_move_stays_in_bounds() {
+        assert_eq!(clamp_move(0, -3, 10), 0);
+        assert_eq!(clamp_move(5, 3, 10), 8);
+        assert_eq!(clamp_move(8, 3, 10), 9);
+        assert_eq!(clamp_move(0, 3, 0), 0);
+    }
+
+    #[test]
+    fn click_volume_maps_cell_to_fill_up_to_target() {
+        let cells = Rect::new(20, 5, 10, 1);
+        // 点到第 i 格 = 填满到第 i 格：(i+1)/10
+        assert_eq!(click_volume(cells, 20, 5), Some(10.0));
+        assert_eq!(click_volume(cells, 24, 5), Some(50.0));
+        assert_eq!(click_volume(cells, 29, 5), Some(100.0));
+        // 格外一律 None：其它行、左、右（含右端点）、零宽
+        assert_eq!(click_volume(cells, 20, 4), None);
+        assert_eq!(click_volume(cells, 19, 5), None);
+        assert_eq!(click_volume(cells, 30, 5), None);
+        assert_eq!(click_volume(Rect::new(20, 5, 0, 1), 20, 5), None);
+    }
 
     #[test]
     fn click_seek_ratio_maps_hit_to_unit_interval() {

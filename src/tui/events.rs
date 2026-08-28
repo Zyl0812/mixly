@@ -29,8 +29,14 @@ pub enum AppEvent {
     VolumeDown,
     SeekForward,
     SeekBack,
-    /// 鼠标左键按下（终端单元格坐标，0 起）。用于点击进度条跳转播放位置。
+    /// 鼠标左键按下（终端单元格坐标，0 起）。点击选中 / 双击播放 / 进度条 seek。
     MouseDown { x: u16, y: u16 },
+    /// 鼠标左键拖拽（按住移动）。用于进度条拖拽 seek。
+    MouseDrag { x: u16, y: u16 },
+    /// 鼠标左键释放。拖拽 seek 的落锤点。
+    MouseUp { x: u16, y: u16 },
+    /// 滚轮：lines > 0 向下滚，< 0 向上（一次滚动事件 = 3 行）
+    MouseWheel { x: u16, y: u16, lines: i32 },
     CycleMode,
     /// Tab：切到下一个歌单（方案 C 里歌单是顶部标签行）
     NextPlaylist,
@@ -66,13 +72,17 @@ pub fn poll_event(timeout: Duration, search_mode: bool) -> std::io::Result<Optio
                 map_key_normal(key)
             }))
         }
-        // 其余鼠标事件（移动/滚轮/释放）直接丢弃，不唤醒主循环空转
-        Event::Mouse(mouse) => match mouse.kind {
-            MouseEventKind::Down(MouseButton::Left) => Ok(Some(AppEvent::MouseDown {
-                x: mouse.column,
-                y: mouse.row,
-            })),
-            _ => Ok(None),
+        // 其余鼠标事件（纯移动/右键等）直接丢弃，不唤醒主循环空转
+        Event::Mouse(mouse) => {
+            let (x, y) = (mouse.column, mouse.row);
+            match mouse.kind {
+                MouseEventKind::Down(MouseButton::Left) => Ok(Some(AppEvent::MouseDown { x, y })),
+                MouseEventKind::Drag(MouseButton::Left) => Ok(Some(AppEvent::MouseDrag { x, y })),
+                MouseEventKind::Up(MouseButton::Left) => Ok(Some(AppEvent::MouseUp { x, y })),
+                MouseEventKind::ScrollDown => Ok(Some(AppEvent::MouseWheel { x, y, lines: 3 })),
+                MouseEventKind::ScrollUp => Ok(Some(AppEvent::MouseWheel { x, y, lines: -3 })),
+                _ => Ok(None),
+            }
         },
         _ => Ok(None),
     }
