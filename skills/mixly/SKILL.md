@@ -25,7 +25,7 @@ allowed-tools:
 5. 搜索输出行 `[平台] 歌名-专辑-歌手  id=X`：播放/加歌单用 `id=` 的值；平台参数固定 `netease` | `qq` | `bilibili` | `local`，不要用中文。
 6. 不要并行开多个 play（抢 mpv 管道）；不要把 token 文件内容贴进对话（含 B站 `bilibili_token.json`）。
 7. B站 只播放普通 UGC 视频的音频，无歌词属正常；默认不选 B站 版本，只有用户明确要求时才用。
-8. B站多 P 视频：裸 BV/URL 播放时非交互默认播第 1 P；先用 `mixly parts <id>` 列出分 P 标题问用户选哪 P，再用 `id=BV:pN` 或 URL `?p=N` 精确播；用户要整个合集连播用 `--all-parts`。
+8. B站多 P 视频：裸 BV/URL 播放默认**全部 P 按顺序连播**；用户只要某一 P 时，先 `mixly parts <id>` 列出分 P 标题问选哪 P，再用 `id=BV:pN` 或 URL `?p=N` 精确播单 P。
 
 ## 命令速查
 

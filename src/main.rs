@@ -612,22 +612,22 @@ enum PartChoice {
     Cancel,
 }
 
-/// 交互式分 P 选择：列清单 → 读序号 / a（全部连播）/ q（取消），回车默认第 1 P。
+/// 交互式分 P 选择：列清单 → 回车/a=全部连播（默认），序号=单 P，q=取消。
 fn prompt_part_selection(v: &VideoParts) -> Result<PartChoice> {
     println!("「{}」 UP主：{}，共 {} P：", v.title, v.author, v.parts.len());
     print_parts_list(v);
     loop {
         eprint!(
-            "选择分 P [1-{}]，a=全部连播，q=取消（回车=第 1 P）：",
+            "回车=全部连播；输入序号=只播该 P；q=取消 [1-{}]：",
             v.parts.len()
         );
         let mut line = String::new();
         if std::io::stdin().read_line(&mut line)? == 0 {
-            return Ok(PartChoice::Cancel); // EOF（如管道被关闭）
+            return Ok(PartChoice::All); // EOF（如管道被关闭）走默认：全部连播
         }
         let t = line.trim();
         if t.is_empty() {
-            return Ok(PartChoice::One(0));
+            return Ok(PartChoice::All);
         }
         if t.eq_ignore_ascii_case("q") {
             return Ok(PartChoice::Cancel);
@@ -710,15 +710,17 @@ async fn play_bilibili_by_ref(
         return Ok(true);
     }
 
-    // 非交互（脚本/agent 调用）：保持旧行为播第 1 P，并提示如何选 P
+    // 非交互（脚本/agent 调用）：多 P 默认全部按顺序连播；要单 P 用 ?p=N 或 BV:pN
     eprintln!(
-        "提示：「{}」共 {} P，默认播放第 1 P。查看分 P：mixly parts {id}；选 P：URL 加 ?p=N 或用 {}:pN；全部连播加 --all-parts。",
+        "提示：「{}」共 {} P，按顺序连播全部。只播某一 P：URL 加 ?p=N 或用 {}:pN；查看分 P：mixly parts {id}。",
         parts.title,
         parts.parts.len(),
         parts.bvid
     );
-    let song = bilibili_part_song(&parts, &parts.parts[0]);
-    play_songs(api.clone(), paths, cfg, vec![song], one_mode(loop_flag), None).await?;
+    if random {
+        eprintln!("提示: 多 P 连播按分 P 顺序，忽略 --random");
+    }
+    play_songs(api.clone(), paths, cfg, all_songs(&parts), queue_mode(loop_flag), None).await?;
     Ok(true)
 }
 
