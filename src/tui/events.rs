@@ -13,10 +13,11 @@ pub enum AppEvent {
     Next,
     Prev,
     Search,
+    /// a：弹出歌单选择浮层（对搜索命中 / 分 P 面板选中的那一 P）
     Add,
-    /// A：分 P 面板打开时把整个视频的全部 P 加入当前歌单
+    /// A：分 P 面板打开时把整个视频的全部 P 弹出歌单选择
     AddAll,
-    /// p：B站分 P 面板（显示全部分 P，Tab 切焦点后可选 P 播放/入歌单）
+    /// p：B站分 P 面板（显示全部分 P，打开即持焦点，可选 P 播放/入歌单）
     ToggleParts,
     /// 当前歌单内：选中曲上移一位
     MoveSongUp,

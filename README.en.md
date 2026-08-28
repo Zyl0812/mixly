@@ -171,8 +171,8 @@ mixly tui
 | `Space` | Pause / resume |
 | `n` / `N` | Next / previous |
 | `/` | Search |
-| `a` | Add search hit to playlist |
-| `p` | Bilibili multi-part panel (Tab to focus, Enter plays a part, `a` adds one part, `A` adds all) |
+| `a` | Add to playlist (pops a playlist picker, Enter to confirm) |
+| `p` | Bilibili multi-part panel (focused on open, Enter plays a part, `a` adds one part, `A` adds all, Tab back to main list) |
 | `+` / `-` | Volume |
 | `h` / `l` | Seek ±5s |
 | `m` | Cycle play mode |

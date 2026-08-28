@@ -82,6 +82,9 @@ pub fn draw(f: &mut Frame, app: &App) {
     if app.show_parts {
         draw_parts_overlay(f, area, app);
     }
+    if app.show_add_picker {
+        draw_add_picker_overlay(f, area, app);
+    }
     if app.show_help {
         draw_help(f, area);
     }
@@ -172,7 +175,7 @@ fn draw_hints(f: &mut Frame, area: Rect, app: &App) {
     f.render_widget(Block::default().style(t::strip()), area);
     let text = match app.view {
         ViewMode::List => {
-            " j / k 移动   Tab 切歌单   Enter 播放   a 加入歌单   p 分P面板   Q 队列   / 搜索   v 播放页   ? 全部快捷键"
+            " j / k 移动   Tab 切歌单   Enter 播放   a 选歌单加入   p 分P面板   Q 队列   / 搜索   v 播放页   ? 全部快捷键"
         }
         ViewMode::Play => {
             " 空格 暂停   n / N 切歌   h / l ±5s   + / - 音量   m 模式   v 列表   / 搜索   ? 全部快捷键"
@@ -560,6 +563,76 @@ fn draw_parts_overlay(f: &mut Frame, area: Rect, app: &App) {
                     ),
                 ],
                 vec![Span::styled(fmt_ms(p.duration_ms), t::faint())],
+                width,
+            ))
+        })
+        .collect();
+    render_list_at(f, inner, items, cur, start);
+}
+
+// ── 歌单选择浮层（a 打开，打开即持焦点：Enter 确认 / Esc 取消）────────────
+
+/// 歌单选择浮层宽度
+const ADD_PICKER_W: u16 = 44;
+
+fn draw_add_picker_overlay(f: &mut Frame, area: Rect, app: &App) {
+    let n = app.playlists.len();
+    let w = ADD_PICKER_W.min(area.width.saturating_sub(4));
+    let h = ((n as u16) + 4).min(area.height.saturating_sub(4));
+    if w < 20 || h < 6 {
+        return;
+    }
+    let rect = Rect {
+        x: area.x + (area.width.saturating_sub(w)) / 2,
+        y: area.y + (area.height.saturating_sub(h)) / 2,
+        width: w,
+        height: h,
+    };
+    f.render_widget(Clear, rect);
+
+    let total = app.pending_add.len();
+    let title = if total > 1 {
+        format!(" 加入歌单（{total} 首） ")
+    } else {
+        " 加入歌单 ".to_string()
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        // 浮层打开即持焦点，边框直接用强调色
+        .border_style(t::accent())
+        .title(Span::styled(title, t::bold_accent()))
+        .title_bottom(Span::styled(" Enter 确认 · Esc 取消 ", t::faint()))
+        .style(Style::default().bg(t::RAISED));
+    let inner = block.inner(rect);
+    f.render_widget(block, rect);
+
+    let cur = app.add_picker_cursor;
+    let view_h = inner.height as usize;
+    let start = window_start(cur, n, view_h);
+    let items: Vec<ListItem> = app
+        .playlists
+        .iter()
+        .enumerate()
+        .map(|(i, pl)| {
+            let selected = i == cur;
+            let width = inner.width;
+            ListItem::new(spread(
+                vec![
+                    Span::styled(
+                        if selected { " ▶ " } else { "   " },
+                        if selected { t::accent() } else { t::faint() },
+                    ),
+                    Span::styled(
+                        trunc(&pl.name, width.saturating_sub(12) as usize),
+                        if selected {
+                            t::bold_accent()
+                        } else {
+                            Style::default().fg(t::TEXT)
+                        },
+                    ),
+                ],
+                vec![Span::styled(format!("{} 首 ", pl.songs.len()), t::faint())],
                 width,
             ))
         })
@@ -997,8 +1070,8 @@ fn draw_help(f: &mut Frame, area: Rect) {
 
     let rows: [(&str, &str, &str, &str); 10] = [
         ("j / k", "上下移动", "/", "搜索三平台"),
-        ("Tab", "切歌单/分P焦点", "a", "加入当前歌单"),
-        ("⇧Tab", "上一个歌单", "A", "整个视频入歌单"),
+        ("Tab", "切歌单/分P焦点", "a", "选歌单加入"),
+        ("⇧Tab", "上一个歌单", "A", "整个视频选歌单加入"),
         ("Enter", "播放选中", "K / J", "歌单内调序"),
         ("空格", "暂停 / 继续", "Q", "播放队列浮层"),
         ("n / N", "下一首 / 上一首", "p", "分 P 面板"),
@@ -1196,6 +1269,9 @@ mod tests {
             parts: None,
             parts_cursor: 0,
             parts_focused: false,
+            show_add_picker: false,
+            add_picker_cursor: 0,
+            pending_add: Vec::new(),
             quality: Quality::Exhigh,
             login_netease: true,
             login_qq: true,
@@ -1292,6 +1368,26 @@ mod tests {
         let text = buffer_text(&term);
         assert!(text.contains("分 P"), "面板标题应出现: {text}");
         assert!(text.contains("第 2 讲"), "选中行应出现: {text}");
+    }
+
+    /// 歌单选择浮层：所有终端尺寸下不 panic，且列出歌单名与歌曲数。
+    #[test]
+    fn add_picker_overlay_renders_and_lists_playlists() {
+        let mut app = demo_app();
+        app.show_add_picker = true;
+        app.add_picker_cursor = 1;
+        app.pending_add = vec![song("搜索命中", Platform::Qq)];
+        for (w, h) in [(120u16, 34u16), (80, 24), (40, 10)] {
+            let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+            term.draw(|f| draw(f, &app))
+                .unwrap_or_else(|e| panic!("{w}x{h} 歌单选择浮层渲染失败: {e}"));
+        }
+        let mut term = Terminal::new(TestBackend::new(120, 34)).unwrap();
+        term.draw(|f| draw(f, &app)).unwrap();
+        let text = buffer_text(&term);
+        assert!(text.contains("加入歌单"), "浮层标题应出现: {text}");
+        assert!(text.contains("我的收藏"), "歌单名应出现: {text}");
+        assert!(text.contains("通勤路上"), "歌单名应出现: {text}");
     }
 
     /// 登录浮层要能把三种状态、账号和过期时间全部摆出来。

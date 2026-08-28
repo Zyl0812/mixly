@@ -88,8 +88,15 @@ pub struct App {
     /// 分 P 面板内容；None 表示未打开过
     pub parts: Option<VideoParts>,
     pub parts_cursor: usize,
-    /// 分 P 面板是否持有焦点（Tab 在主列表与面板间切换）
+    /// 分 P 面板是否持有焦点。面板打开时默认持焦点（弹出来就是为了马上操作），
+    /// Tab 才切回主列表
     pub parts_focused: bool,
+    /// a 切换：「选择歌单」浮层。搜索命中 / 分 P 面板按 a（或 A）时弹出，
+    /// 打开即持焦点：j/k 选歌单，Enter 确认，Esc 取消
+    pub show_add_picker: bool,
+    pub add_picker_cursor: usize,
+    /// 待加入歌单的歌曲（确认前暂存）
+    pub pending_add: Vec<Song>,
     /// 顶栏展示用
     pub quality: Quality,
     pub login_netease: bool,
@@ -149,6 +156,9 @@ pub async fn run_tui(deps: TuiDeps) -> Result<()> {
         parts: None,
         parts_cursor: 0,
         parts_focused: false,
+        show_add_picker: false,
+        add_picker_cursor: 0,
+        pending_add: Vec::new(),
         quality: deps.quality,
         login_netease: deps.api.is_logged_in(Platform::Netease),
         login_qq: deps.api.is_logged_in(Platform::Qq),
@@ -290,6 +300,33 @@ async fn run_loop(
                 AppEvent::Quit => break,
                 AppEvent::Escape | AppEvent::ToggleHelp => app.show_help = false,
                 _ => {}
+            }
+            continue;
+        }
+
+        // 「选择歌单」浮层打开即持焦点：j/k 选歌单，Enter 确认，Esc/a 取消。
+        if app.show_add_picker {
+            match ev {
+                AppEvent::Quit => break,
+                AppEvent::Escape | AppEvent::Add => {
+                    close_add_picker(app);
+                    app.status_message = "已取消加入歌单".into();
+                }
+                AppEvent::Up => {
+                    if app.add_picker_cursor > 0 {
+                        app.add_picker_cursor -= 1;
+                    }
+                }
+                AppEvent::Down => {
+                    if app.add_picker_cursor + 1 < app.playlists.len() {
+                        app.add_picker_cursor += 1;
+                    }
+                }
+                AppEvent::Enter => confirm_add_picker(app, deps),
+                _ => {}
+            }
+            if let Some(err) = app.error.take() {
+                app.status_message = err;
             }
             continue;
         }
@@ -498,35 +535,28 @@ async fn run_loop(
             }
             AppEvent::Add => {
                 if app.show_parts && app.parts_focused {
-                    // 分 P 面板：单 P 加入当前歌单
+                    // 分 P 面板：单 P 弹出歌单选择
                     if let Some(v) = app.parts.clone() {
                         if let Some(part) = v.parts.get(app.parts_cursor) {
-                            let song = bilibili_part_song(&v, part);
-                            add_songs_to_current_playlist(app, deps, vec![song]);
+                            open_add_picker(app, vec![bilibili_part_song(&v, part)]);
                         }
                     }
-                } else if let (Some(song), Some(pl)) = (
-                    app.search_results.get(app.search_cursor).cloned(),
-                    app.playlists.get(app.playlist_cursor),
-                ) {
-                    let pl_id = pl.id.clone();
-                    match deps.store.add_song(&pl_id, song) {
-                        Ok(_) => {
-                            app.playlists = deps.store.list().unwrap_or_default();
-                            app.status_message = "已加入歌单".into();
-                        }
-                        Err(e) => app.error = Some(e.to_string()),
+                } else if app.focus == FocusPane::Search {
+                    if let Some(song) = app.search_results.get(app.search_cursor).cloned() {
+                        open_add_picker(app, vec![song]);
+                    } else {
+                        app.status_message = "没有选中的搜索结果".into();
                     }
                 } else {
-                    app.status_message = "请先选中搜索结果与目标歌单".into();
+                    app.status_message = "a：在搜索结果或分 P 面板中选歌加入歌单".into();
                 }
             }
             AppEvent::AddAll => {
-                // 分 P 面板开着（不限焦点）：整个视频的全部 P 加入当前歌单
+                // 分 P 面板开着（不限焦点）：整个视频的全部 P 弹出歌单选择
                 if let Some(v) = app.parts.clone().filter(|_| app.show_parts) {
                     let songs: Vec<Song> =
                         v.parts.iter().map(|p| bilibili_part_song(&v, p)).collect();
-                    add_songs_to_current_playlist(app, deps, songs);
+                    open_add_picker(app, songs);
                 } else {
                     app.status_message = "先按 p 打开 B 站视频的分 P 面板".into();
                 }
@@ -617,9 +647,10 @@ async fn toggle_parts(app: &mut App, deps: &TuiDeps) {
             let n = v.parts.len();
             app.parts = Some(v);
             app.parts_cursor = 0;
-            app.parts_focused = false;
+            // 面板打开即持焦点：弹出来就是为了马上选 P，不该再按一次 Tab
+            app.parts_focused = true;
             app.show_parts = true;
-            app.status_message = format!("共 {n} P，Tab 切到分 P 面板选择");
+            app.status_message = format!("共 {n} P，j/k 选择，Enter 播放，Tab 返回主列表");
         }
         Ok(_) => app.status_message = "该视频只有一个分 P".into(),
         Err(e) => app.error = Some(format!("分 P 拉取失败: {e}")),
@@ -643,9 +674,42 @@ async fn expand_bilibili_parts(api: &ApiClient, song: Song) -> Option<Vec<Song>>
     }
 }
 
-/// 一组歌曲加入当前选中歌单并刷新本地缓存的歌单列表。
-fn add_songs_to_current_playlist(app: &mut App, deps: &TuiDeps, songs: Vec<Song>) {
-    let Some(pl) = app.playlists.get(app.playlist_cursor) else {
+/// a：把待加入的歌曲暂存起来并弹出歌单选择浮层（打开即持焦点）。
+fn open_add_picker(app: &mut App, songs: Vec<Song>) {
+    if app.playlists.is_empty() {
+        app.status_message = "还没有歌单，无法加入".into();
+        return;
+    }
+    let n = songs.len();
+    app.pending_add = songs;
+    // 默认停在当前歌单上，多数情况下就是要加到这里
+    app.add_picker_cursor = app.playlist_cursor.min(app.playlists.len() - 1);
+    app.show_add_picker = true;
+    app.status_message = if n > 1 {
+        format!("选择歌单（{n} 首）：j/k 移动，Enter 确认，Esc 取消")
+    } else {
+        "选择歌单：j/k 移动，Enter 确认，Esc 取消".into()
+    };
+}
+
+fn close_add_picker(app: &mut App) {
+    app.show_add_picker = false;
+    app.pending_add.clear();
+    app.add_picker_cursor = 0;
+}
+
+/// 浮层里按 Enter：把暂存的歌曲加进选中的歌单。
+fn confirm_add_picker(app: &mut App, deps: &TuiDeps) {
+    let songs = std::mem::take(&mut app.pending_add);
+    let idx = app.add_picker_cursor;
+    app.show_add_picker = false;
+    app.add_picker_cursor = 0;
+    add_songs_to_playlist(app, deps, idx, songs);
+}
+
+/// 一组歌曲加入指定歌单并刷新本地缓存的歌单列表。
+fn add_songs_to_playlist(app: &mut App, deps: &TuiDeps, pl_idx: usize, songs: Vec<Song>) {
+    let Some(pl) = app.playlists.get(pl_idx) else {
         app.status_message = "没有选中的歌单".into();
         return;
     };
@@ -664,7 +728,7 @@ fn add_songs_to_current_playlist(app: &mut App, deps: &TuiDeps, songs: Vec<Song>
     }
     app.playlists = deps.store.list().unwrap_or_default();
     app.status_message = if total <= 1 {
-        "已加入歌单".into()
+        format!("已加入歌单「{pl_name}」")
     } else {
         format!("已把 {added}/{total} P 加入歌单「{pl_name}」")
     };
