@@ -35,6 +35,10 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 unicode-width = "0.2"
 uuid = { version = "1", features = ["v4"] }
 
+
+[target.'cfg(windows)'.dependencies]
+# 进入 TUI 时把控制台输入法切成英文（IMM32），退出还原
+windows-sys = { version = "0.61", features = ["Win32_System_Console", "Win32_UI_Input_Ime"] }
 [dev-dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "io-util", "sync"] }
 tempfile = "3"

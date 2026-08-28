@@ -1,5 +1,6 @@
 pub mod app;
 mod events;
+mod ime;
 mod logo;
 mod theme;
 mod ui;

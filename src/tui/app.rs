@@ -198,6 +198,9 @@ pub async fn run_tui(deps: TuiDeps) -> Result<()> {
     enable_raw_mode()?;
     let mut stdout = std::io::stdout();
     execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
+    // 进 TUI 默认英文输入法（Windows IME 状态是按控制台继承的，与 TUI 无关）；
+    // 搜索时用户仍可按 Shift 手动切中文。guard 在 run_tui 返回时 drop 还原。
+    let _ime = super::ime::ImeGuard::enter();
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
