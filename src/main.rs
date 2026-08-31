@@ -232,6 +232,16 @@ fn cmd_skill(action: &SkillCmd) -> Result<()> {
                     println!("Claude plugin + status line already configured.");
                 }
             }
+            // pi 全局安装顺带装播放状态 extension
+            if *agent == SkillAgent::Pi && *global {
+                let (ext_path, ext_changed) = mixly::skill::install_pi_extension(*force)?;
+                if ext_changed {
+                    println!("Installed pi status extension:");
+                    println!("  {}", ext_path.display());
+                } else {
+                    println!("Pi status extension already installed.");
+                }
+            }
             println!("Restart the agent if the skill is not detected automatically.");
         }
         SkillCmd::Uninstall {
@@ -258,6 +268,15 @@ fn cmd_skill(action: &SkillCmd) -> Result<()> {
                     println!("  {}", plugin_path.display());
                 } else {
                     println!("Claude plugin not installed (nothing to remove).");
+                }
+            }
+            if *agent == SkillAgent::Pi && *global {
+                let (ext_path, ext_changed) = mixly::skill::uninstall_pi_extension(*force)?;
+                if ext_changed {
+                    println!("Removed pi status extension:");
+                    println!("  {}", ext_path.display());
+                } else {
+                    println!("Pi status extension not installed (nothing to remove).");
                 }
             }
         }

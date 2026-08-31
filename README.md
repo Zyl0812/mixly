@@ -66,7 +66,7 @@
 
 最后回到当前 Claude Code 会话执行 `/reload-plugins`。只想要状态栏、不装插件的话，跑第 1 步和第 4 步就够了。
 
-Codex / Grok 用户装 skill：`mixly skill install codex --global`（或 `grok`），详见 [Agent skill](#agent-skill)。
+Codex / Grok / pi 用户装 skill：`mixly skill install codex --global`（或 `grok` / `pi`），详见 [Agent skill](#agent-skill)。pi 全局安装还会顺带装播放状态 extension（`~/.pi/agent/extensions/mixly-status.ts`，pi 里 `/reload` 后生效，`/mixly-status` 可开关）。
 
 ## 使用
 
@@ -204,7 +204,7 @@ mixly tui
 mixly 自带一份 [`skills/mixly/SKILL.md`](skills/mixly/SKILL.md)，已编译进 `mixly.exe`，装进 AI 编码助手后就能用上面那种对话方式操作播放器——背后调的还是同一个 `mixly` 命令，不碰源码。
 
 ```powershell
-mixly skill install claude --global               # 也可换成 codex / grok；用户目录，所有项目可用
+mixly skill install claude --global               # 也可换成 codex / grok / pi；用户目录，所有项目可用
 mixly skill install claude --project              # 只装到当前目录
 mixly skill path codex --global
 mixly skill uninstall codex --global

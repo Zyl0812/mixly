@@ -50,6 +50,7 @@ pub enum SkillAgent {
     Claude,
     Codex,
     Grok,
+    Pi,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -66,7 +67,7 @@ pub fn skill_file_path(agent: SkillAgent, scope: SkillScope) -> Result<PathBuf> 
             .to_path_buf(),
         SkillScope::Project => std::env::current_dir().context("无法确定当前目录")?,
     };
-    Ok(skill_file_path_from_base(&base, agent))
+    Ok(skill_file_path_from_base(&base, agent, scope))
 }
 
 pub fn install_skill(agent: SkillAgent, scope: SkillScope, force: bool) -> Result<(PathBuf, bool)> {
@@ -85,22 +86,29 @@ pub fn uninstall_skill(
     Ok((path, changed))
 }
 
-fn skill_file_path_from_base(base: &Path, agent: SkillAgent) -> PathBuf {
+fn skill_file_path_from_base(base: &Path, agent: SkillAgent, scope: SkillScope) -> PathBuf {
+    // pi 的全局 skill 目录是 ~/.pi/agent/skills，项目级是 .pi/skills，
+    // 与其他 agent「同一 root 两种 scope」的布局不同。
     let root = match agent {
-        SkillAgent::Claude => ".claude",
-        SkillAgent::Codex => ".agents",
-        SkillAgent::Grok => ".grok",
+        SkillAgent::Claude => base.join(".claude"),
+        SkillAgent::Codex => base.join(".agents"),
+        SkillAgent::Grok => base.join(".grok"),
+        SkillAgent::Pi => match scope {
+            SkillScope::Global => base.join(".pi").join("agent"),
+            SkillScope::Project => base.join(".pi"),
+        },
     };
-    base.join(root)
-        .join("skills")
-        .join("mixly")
-        .join("SKILL.md")
+    root.join("skills").join("mixly").join("SKILL.md")
 }
 
 fn install_at(path: &Path, force: bool) -> Result<bool> {
+    install_content_at(path, MIXLY_SKILL.as_bytes(), force)
+}
+
+fn install_content_at(path: &Path, content: &[u8], force: bool) -> Result<bool> {
     if path.exists() {
         let current = fs::read(path).with_context(|| format!("读取 {}", path.display()))?;
-        if current == MIXLY_SKILL.as_bytes() {
+        if current == content {
             return Ok(false);
         }
         if !force {
@@ -108,27 +116,69 @@ fn install_at(path: &Path, force: bool) -> Result<bool> {
         }
     }
 
-    let parent = path.parent().context("Skill 路径没有父目录")?;
+    let parent = path.parent().context("路径没有父目录")?;
     fs::create_dir_all(parent).with_context(|| format!("创建 {}", parent.display()))?;
-    fs::write(path, MIXLY_SKILL).with_context(|| format!("写入 {}", path.display()))?;
+    fs::write(path, content).with_context(|| format!("写入 {}", path.display()))?;
     Ok(true)
 }
 
 fn uninstall_at(path: &Path, force: bool) -> Result<bool> {
+    // skill 独占 skills/mixly 目录，卸载后顺带清理空目录
+    uninstall_content_at(path, MIXLY_SKILL.as_bytes(), force, true)
+}
+
+fn uninstall_content_at(
+    path: &Path,
+    expected: &[u8],
+    force: bool,
+    remove_empty_parent: bool,
+) -> Result<bool> {
     if !path.exists() {
         return Ok(false);
     }
 
     let current = fs::read(path).with_context(|| format!("读取 {}", path.display()))?;
-    if current != MIXLY_SKILL.as_bytes() && !force {
+    if current != expected && !force {
         bail!("{} 已被修改；确认删除请加 --force", path.display());
     }
 
     fs::remove_file(path).with_context(|| format!("删除 {}", path.display()))?;
-    if let Some(parent) = path.parent() {
-        let _ = fs::remove_dir(parent);
+    if remove_empty_parent {
+        if let Some(parent) = path.parent() {
+            let _ = fs::remove_dir(parent);
+        }
     }
     Ok(true)
+}
+
+// ── pi 播放状态 extension（~/.pi/agent/extensions/mixly-status.ts） ─────────
+
+const PI_EXTENSION: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/pi-extension/mixly-status.ts"
+));
+
+fn pi_extension_path() -> Result<PathBuf> {
+    Ok(BaseDirs::new()
+        .context("无法确定用户主目录")?
+        .home_dir()
+        .join(".pi")
+        .join("agent")
+        .join("extensions")
+        .join("mixly-status.ts"))
+}
+
+pub fn install_pi_extension(force: bool) -> Result<(PathBuf, bool)> {
+    let path = pi_extension_path()?;
+    let changed = install_content_at(&path, PI_EXTENSION.as_bytes(), force)?;
+    Ok((path, changed))
+}
+
+pub fn uninstall_pi_extension(force: bool) -> Result<(PathBuf, bool)> {
+    let path = pi_extension_path()?;
+    // ~/.pi/agent/extensions 是共享目录，只删文件，不清目录
+    let changed = uninstall_content_at(&path, PI_EXTENSION.as_bytes(), force, false)?;
+    Ok((path, changed))
 }
 
 // ── Claude Code 插件 + status line（Plan：Claude Code 播放状态插件） ──────
@@ -628,22 +678,38 @@ mod tests {
     fn agent_paths_match_official_layouts() {
         let base = Path::new("workspace");
         assert_eq!(
-            skill_file_path_from_base(base, SkillAgent::Claude),
+            skill_file_path_from_base(base, SkillAgent::Claude, SkillScope::Project),
             base.join(".claude")
                 .join("skills")
                 .join("mixly")
                 .join("SKILL.md")
         );
         assert_eq!(
-            skill_file_path_from_base(base, SkillAgent::Codex),
+            skill_file_path_from_base(base, SkillAgent::Codex, SkillScope::Project),
             base.join(".agents")
                 .join("skills")
                 .join("mixly")
                 .join("SKILL.md")
         );
         assert_eq!(
-            skill_file_path_from_base(base, SkillAgent::Grok),
+            skill_file_path_from_base(base, SkillAgent::Grok, SkillScope::Project),
             base.join(".grok")
+                .join("skills")
+                .join("mixly")
+                .join("SKILL.md")
+        );
+        // pi：全局在 ~/.pi/agent/skills，项目级在 .pi/skills
+        assert_eq!(
+            skill_file_path_from_base(base, SkillAgent::Pi, SkillScope::Global),
+            base.join(".pi")
+                .join("agent")
+                .join("skills")
+                .join("mixly")
+                .join("SKILL.md")
+        );
+        assert_eq!(
+            skill_file_path_from_base(base, SkillAgent::Pi, SkillScope::Project),
+            base.join(".pi")
                 .join("skills")
                 .join("mixly")
                 .join("SKILL.md")

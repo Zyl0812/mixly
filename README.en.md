@@ -34,7 +34,7 @@
 
 **Tell Claude Code:**
 
-> Install Mixly and the status line: https://github.com/Zyl0812/mixly
+> Install Mixly and the status line: <https://github.com/Zyl0812/mixly>
 
 It reads this README and [`install.ps1`](install.ps1), runs the installer, installs the plugin, configures the status line, and prompts you to run `/reload-plugins`. Every step is idempotent, so rerunning is safe.
 
@@ -66,7 +66,7 @@ It reads this README and [`install.ps1`](install.ps1), runs the installer, insta
 
 Then run `/reload-plugins` in the current Claude Code session. If you only want the status line and not the plugin, steps 1 and 4 are enough.
 
-Codex / Grok users install the skill with `mixly skill install codex --global` (or `grok`) — see [Agent skill](#agent-skill).
+Codex / Grok / pi users install the skill with `mixly skill install codex --global` (or `grok` / `pi`) — see [Agent skill](#agent-skill). A pi global install also drops the now-playing extension at `~/.pi/agent/extensions/mixly-status.ts` (run `/reload` in pi; toggle with `/mixly-status`).
 
 ## Usage
 
@@ -174,7 +174,7 @@ mixly tui
 ```
 
 | Key | Action |
-|---|---|
+| --- | --- |
 | `j` / `k` | Move |
 | `Tab` / `⇧Tab` | Switch playlist (toggles focus while the parts panel is open) |
 | `Enter` | Play selection |
@@ -206,7 +206,7 @@ overlays; the progress bar is clickable and draggable; so are the volume cells; 
 mixly ships [`skills/mixly/SKILL.md`](skills/mixly/SKILL.md), embedded in `mixly.exe`. Drop it into an AI coding agent and you get the conversational usage shown above — the agent runs the same `mixly` commands under the hood and never touches mixly's source.
 
 ```powershell
-mixly skill install claude --global               # or codex / grok; user directory, all projects
+mixly skill install claude --global               # or codex / grok / pi; user directory, all projects
 mixly skill install claude --project              # current directory only
 mixly skill path codex --global
 mixly skill uninstall codex --global
@@ -228,7 +228,7 @@ The skill spells out the guardrails, so the agent won't make a mess:
 Config directory (via `directories` crate):
 
 | OS | Path |
-|---|---|
+| --- | --- |
 | Windows | `%APPDATA%\mixly\` |
 | Linux | `~/.config/mixly/` |
 | macOS | `~/Library/Application Support/mixly/` |
