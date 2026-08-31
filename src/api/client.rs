@@ -148,9 +148,41 @@ impl ApiClient {
         if !Self::token_near_expiry(&current) {
             return Ok(Some(current));
         }
-        let api_plat = Self::to_api_platform(platform)?;
         info!(%platform, "登录凭证临近过期，尝试自动续期");
-        let refreshed = match &current {
+        match self.refresh_and_save(platform, &current).await {
+            Ok(new_token) => Ok(Some(new_token)),
+            Err(e) => {
+                warn!(%platform, error = %format!("{e:#}"), "自动续期失败，沿用原凭证");
+                Ok(Some(current))
+            }
+        }
+    }
+
+    /// 强制续期：不检查本地过期时间，用于服务端判定凭证失效（如播放接口返回
+    /// credential rejected）后的恢复。成功则写回本地凭证并返回新 token。
+    async fn force_refresh_token(&self, platform: Platform) -> Result<Option<LoginToken>> {
+        let lock = match platform {
+            Platform::Netease => &self.refresh_locks.netease,
+            Platform::Qq => &self.refresh_locks.qq,
+            _ => return Ok(None),
+        };
+        let _guard = lock.lock().await;
+        let current = match self.load_token(platform)? {
+            Some(t) => t,
+            None => return Ok(None),
+        };
+        info!(%platform, "服务端判定凭证失效，强制续期");
+        self.refresh_and_save(platform, &current).await.map(Some)
+    }
+
+    /// 调上游 refresh 接口续期，成功后写回本地凭证文件。
+    async fn refresh_and_save(
+        &self,
+        platform: Platform,
+        current: &LoginToken,
+    ) -> Result<LoginToken> {
+        let api_plat = Self::to_api_platform(platform)?;
+        let refreshed = match current {
             LoginToken::Netease(t) => {
                 self.inner
                     .login()
@@ -170,29 +202,24 @@ impl ApiClient {
                     .await
             }
         };
-        match refreshed {
-            Ok(new_token) => {
-                if let Err(e) = self.save_token(platform, &new_token) {
-                    warn!(%platform, error = %format!("{e:#}"), "续期成功但写回凭证失败");
-                } else {
-                    info!(%platform, "登录凭证已自动续期");
-                }
-                Ok(Some(new_token))
-            }
-            Err(e) => {
-                warn!(%platform, error = %e, "自动续期失败，沿用原凭证");
-                Ok(Some(current))
-            }
+        let new_token = refreshed.context("登录凭证续期请求失败")?;
+        if let Err(e) = self.save_token(platform, &new_token) {
+            warn!(%platform, error = %format!("{e:#}"), "续期成功但写回凭证失败");
+        } else {
+            info!(%platform, "登录凭证已自动续期");
         }
+        Ok(new_token)
     }
 
     /// token 无过期信息时视为不需要续期；有过期时间时，剩余不足阈值（含已过期）即需要。
+    /// QQ 的 musickey 是短期播放凭证（通常约数天），阈值远小于网易云。
     fn token_near_expiry(token: &LoginToken) -> bool {
-        let expires_at = match token {
-            LoginToken::Netease(t) => t.expires_at(),
-            LoginToken::Tencent(t) => t.expires_at(),
+        let (expires_at, ahead_secs) = match token {
+            LoginToken::Netease(t) => (t.expires_at(), REFRESH_AHEAD_SECS_NETEASE),
+            // TencentLoginToken::expires_at() 优先返回 music_key 过期时间，回退会话过期时间
+            LoginToken::Tencent(t) => (t.expires_at(), REFRESH_AHEAD_SECS_QQ),
         };
-        expires_at.is_some_and(|exp| now_unix_secs() + REFRESH_AHEAD_SECS >= exp)
+        expires_at.is_some_and(|exp| now_unix_secs() + ahead_secs >= exp)
     }
 
     pub fn save_token(&self, platform: Platform, token: &LoginToken) -> Result<()> {
@@ -476,7 +503,44 @@ impl ApiClient {
         }
         let api_plat = Self::to_api_platform(platform)?;
         let token = self.load_token_refreshed(platform).await?;
+        match self
+            .try_play_url(api_plat, platform, id, token.as_ref(), quality)
+            .await
+        {
+            Ok(url) => Ok(url),
+            Err(e) => {
+                // QQ 凭证被服务端判定失效（musickey 过期/被吊销）：不看本地过期时间，
+                // 强制续期后重试一次。本地时间判断与服务端真实状态可能不一致。
+                if platform != Platform::Qq || !Self::is_credential_rejected(&e) {
+                    return Err(e);
+                }
+                warn!(%platform, id, "播放凭证被服务端拒绝，强制续期后重试一次");
+                let new_token = self
+                    .force_refresh_token(platform)
+                    .await
+                    .context("凭证失效后的强制续期失败")?;
+                self.try_play_url(api_plat, platform, id, new_token.as_ref(), quality)
+                    .await
+            }
+        }
+    }
 
+    /// 判断错误链中是否包含 QQ 凭证被服务端拒绝（code 1000/104401/104400）。
+    fn is_credential_rejected(err: &anyhow::Error) -> bool {
+        err.chain()
+            .filter_map(|c| c.downcast_ref::<netease_qq_music_api::MusicClientError>())
+            .any(|m| m.is_tencent_credential_rejected())
+    }
+
+    /// 按音质阶梯请求播放地址。QQ 凭证被拒时中断阶梯直接报错（降级无意义）。
+    async fn try_play_url(
+        &self,
+        api_plat: ApiPlatform,
+        platform: Platform,
+        id: &str,
+        token: Option<&LoginToken>,
+        quality: Quality,
+    ) -> Result<String> {
         // Prefer preferred quality; fall back down the ladder on failure.
         let ladder = quality_ladder(quality);
         let mut last_err = None;
@@ -489,7 +553,7 @@ impl ApiClient {
                 .id(id)
                 .level(level)
                 .platform(api_plat);
-            if let Some(ref t) = token {
+            if let Some(t) = token {
                 req = match t {
                     LoginToken::Netease(n) => req.login(n),
                     LoginToken::Tencent(qq) => req.login(qq),
@@ -504,8 +568,14 @@ impl ApiClient {
                     last_err = Some(anyhow!("empty play url for {platform}/{id} @ {q:?}"));
                 }
                 Err(e) => {
-                    last_err = Some(anyhow!("play url failed ({platform}/{id} @ {q:?}): {e}"));
+                    let rejected = e.is_tencent_credential_rejected();
+                    last_err = Some(
+                        anyhow!(e).context(format!("play url failed ({platform}/{id} @ {q:?})")),
+                    );
                     warn!(error = %last_err.as_ref().unwrap(), "quality fallback");
+                    if rejected {
+                        break;
+                    }
                 }
             }
         }
@@ -745,7 +815,10 @@ fn quality_ladder(preferred: Quality) -> Vec<Quality> {
 }
 
 /// 距过期不足该阈值（含已过期）时，加载 token 会先尝试自动续期。
-const REFRESH_AHEAD_SECS: i64 = 3 * 24 * 3600;
+/// 网易云凭证有效期长，提前 3 天续期。
+const REFRESH_AHEAD_SECS_NETEASE: i64 = 3 * 24 * 3600;
+/// QQ 的 musickey 是短期播放凭证（keyExpiresIn 通常只有数天），提前 12 小时续期。
+const REFRESH_AHEAD_SECS_QQ: i64 = 12 * 3600;
 
 fn now_unix_secs() -> i64 {
     std::time::SystemTime::now()

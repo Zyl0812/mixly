@@ -53,13 +53,28 @@ pub enum MusicClientError {
     /// QQ 音乐登录响应字段缺失或非法。
     #[error("invalid tencent login token response field: `{0}`")]
     InvalidTencentLoginTokenField(&'static str),
+    /// QQ 音乐登录/业务接口返回了非零业务错误码（如 1000/104401/104400 表示凭证已被服务端拒绝）。
+    #[error("tencent server rejected request (code: {0})")]
+    TencentCredentialRejected(i64),
     /// 登录 token 所属平台与请求平台不一致。
     #[error(
         "token platform mismatch: expected `{expected_platform}`, got `{token_platform}` token"
     )]
-    AuthTokenPlatformMismatch { expected_platform: &'static str, token_platform: &'static str },
+    AuthTokenPlatformMismatch {
+        expected_platform: &'static str,
+        token_platform: &'static str,
+    },
 }
 
+impl MusicClientError {
+    /// 是否为 QQ 凭证被服务端判定失效（musickey / refresh_key 过期或被吊销）的业务错误码。
+    pub fn is_tencent_credential_rejected(&self) -> bool {
+        matches!(
+            self,
+            Self::TencentCredentialRejected(1000 | 104401 | 104400)
+        )
+    }
+}
 /// 音乐客户端统一结果类型。
 ///
 /// 约定所有公开 API 都返回 [`MusicClientResult`]。

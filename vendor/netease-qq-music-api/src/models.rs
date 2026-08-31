@@ -400,7 +400,12 @@ impl NeteaseLoginToken {
         csrf: impl Into<String>,
         expires_at: Option<i64>,
     ) -> Self {
-        Self { music_u: music_u.into(), music_r_u: music_r_u.into(), csrf: csrf.into(), expires_at }
+        Self {
+            music_u: music_u.into(),
+            music_r_u: music_r_u.into(),
+            csrf: csrf.into(),
+            expires_at,
+        }
     }
 
     /// 返回过期时间戳（秒）。
@@ -427,27 +432,51 @@ impl NeteaseLoginToken {
     ///
     /// 与 [`Self::to_cookie`] 相比会附带 `MUSIC_R_U`。
     pub fn to_refresh_cookie(&self) -> String {
-        format!("MUSIC_U={}; MUSIC_R_U={}; __csrf={}", self.music_u, self.music_r_u, self.csrf)
+        format!(
+            "MUSIC_U={}; MUSIC_R_U={}; __csrf={}",
+            self.music_u, self.music_r_u, self.csrf
+        )
     }
 }
 
 /// QQ 音乐登录 token。
 ///
 /// 字段为 crate 内可见，外部请通过构造函数与辅助方法使用。
+///
+/// 过期时间拆分为两层：
+/// - `music_key_expires_at`：短期播放凭证（musickey / qm_keyst）的过期时间，
+///   来自 `musickeyCreateTime + keyExpiresIn`，通常只有数天；
+/// - `session_expires_at`：长期登录会话（refresh 授权）的过期时间，来自 `expired_at`。
+/// 判断是否应续期必须使用前者，否则会出现播放凭证早已失效但本地仍判定未过期的问题。
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct TencentLoginToken {
     pub(crate) music_id: u64,
     pub(crate) music_key: String,
+    #[serde(default)]
     pub(crate) refresh_token: String,
+    #[serde(default)]
     pub(crate) refresh_key: String,
     pub(crate) login_type: u64,
-    pub(crate) expires_at: Option<i64>,
+    /// 短期播放凭证过期时间（秒）。
+    #[serde(default)]
+    pub(crate) music_key_expires_at: Option<i64>,
+    /// 长期登录会话过期时间（秒）。旧版凭证文件中的 `expires_at` 字段也反序列化到这里。
+    #[serde(default, alias = "expires_at")]
+    pub(crate) session_expires_at: Option<i64>,
+    #[serde(default)]
+    pub(crate) openid: String,
+    #[serde(default)]
+    pub(crate) access_token: String,
+    #[serde(default)]
+    pub(crate) unionid: String,
+    #[serde(default)]
+    pub(crate) str_musicid: String,
 }
 
 impl TencentLoginToken {
     /// 构造 QQ 音乐登录 token。
     ///
-    /// `expires_at` 为 Unix 时间戳（秒），[`None`] 表示未知过期时间。
+    /// `expires_at` 为 Unix 时间戳（秒），作为 `music_key_expires_at` 使用；[`None`] 表示未知过期时间。
     /// `login_type` 为平台定义的登录类型值。
     pub fn new(
         music_id: u64,
@@ -462,14 +491,26 @@ impl TencentLoginToken {
             music_key: music_key.into(),
             refresh_token: refresh_token.into(),
             refresh_key: refresh_key.into(),
-            expires_at,
             login_type,
+            music_key_expires_at: expires_at,
+            session_expires_at: None,
+            openid: String::new(),
+            access_token: String::new(),
+            unionid: String::new(),
+            str_musicid: String::new(),
         }
     }
 
-    /// 返回过期时间戳（秒）。
+    /// 返回短期播放凭证（musickey）的过期时间戳（秒）。
+    ///
+    /// 续期判断应以此为准；为 [`None`] 时回退到会话过期时间。
     pub fn expires_at(&self) -> Option<i64> {
-        self.expires_at
+        self.music_key_expires_at.or(self.session_expires_at)
+    }
+
+    /// 返回长期登录会话的过期时间戳（秒）。
+    pub fn session_expires_at(&self) -> Option<i64> {
+        self.session_expires_at
     }
 
     pub fn to_cookie(&self) -> String {

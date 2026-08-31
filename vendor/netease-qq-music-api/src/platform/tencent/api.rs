@@ -462,6 +462,11 @@ impl TencentClient {
                 token,
             )
             .await?;
+        // 凭证失效时服务端返回业务错误码且 data 为空，提前暴露以便调用方强制续期重试。
+        let code = response.result_code();
+        if code != 0 {
+            return Err(MusicClientError::TencentCredentialRejected(code));
+        }
         Ok(response.into())
     }
 
@@ -558,8 +563,9 @@ impl TencentClient {
         token: Option<&TencentLoginToken>,
     ) -> MusicClientResult<PlaylistListResult> {
         let page = Self::page_num(offset, limit);
-        let category_id =
-            cat.parse::<u64>().map_err(|_| MusicClientError::InvalidCategoryId(cat.to_owned()))?;
+        let category_id = cat
+            .parse::<u64>()
+            .map_err(|_| MusicClientError::InvalidCategoryId(cat.to_owned()))?;
         let response = self
             .post::<TSonglistListResponse>(
                 json!({
@@ -613,7 +619,10 @@ impl TencentClient {
             MqttLoginEvent::QrCodeExpired => Ok(LoginStatus::QrCodeExpired),
             MqttLoginEvent::Canceled => Err(MusicClientError::TencentLoginCanceled),
             MqttLoginEvent::LoginFailed => Err(MusicClientError::TencentLoginFailed),
-            MqttLoginEvent::Cookies { music_id, music_key } => self
+            MqttLoginEvent::Cookies {
+                music_id,
+                music_key,
+            } => self
                 .login_with_mobile_ticket(qrcode_id, music_id, music_key.as_str())
                 .await
                 .map(LoginToken::Tencent)
@@ -625,18 +634,57 @@ impl TencentClient {
         &self,
         token: &TencentLoginToken,
     ) -> MusicClientResult<TencentLoginToken> {
+        // 续期参数对齐社区参考实现（qqmusic-api-python refresh_credential）：
+        // 仅 refresh_key/refresh_token/musickey/musicid 会被服务端以 code=1000 拒绝，
+        // 必须按 login_type 补齐 openid/access_token/expired_in/loginMode 等字段。
+        let str_musicid = if token.str_musicid.is_empty() {
+            token.music_id.to_string()
+        } else {
+            token.str_musicid.clone()
+        };
+        let param = match token.login_type {
+            // 微信登录
+            1 => json!({
+                "openid": token.openid,
+                "refresh_token": token.refresh_token,
+                "str_musicid": str_musicid,
+                "musickey": token.music_key,
+                "unionid": token.unionid,
+                "refresh_key": token.refresh_key,
+                "loginMode": 2,
+            }),
+            // QQ 登录
+            2 => json!({
+                "openid": token.openid,
+                "access_token": token.access_token,
+                "refresh_token": token.refresh_token,
+                "expired_in": token.session_expires_at.unwrap_or(0),
+                "musicid": token.music_id,
+                "musickey": token.music_key,
+                "refresh_key": token.refresh_key,
+                "loginMode": 2,
+            }),
+            // 其他登录类型（如手机客户端扫码）：全量兜底参数
+            _ => json!({
+                "openid": token.openid,
+                "access_token": token.access_token,
+                "refresh_token": token.refresh_token,
+                "expired_in": token.session_expires_at.unwrap_or(0),
+                "str_musicid": str_musicid,
+                "musicid": token.music_id,
+                "musickey": token.music_key,
+                "unionid": token.unionid,
+                "refresh_key": token.refresh_key,
+                "loginMode": 2,
+            }),
+        };
         let response = self
             .post::<TLoginInfoResponse>(
                 json!({
                     "result": {
                         "module": "music.login.LoginServer",
                         "method": "Login",
-                        "param": {
-                            "refresh_key": token.refresh_key,
-                            "refresh_token": token.refresh_token,
-                            "musickey": token.music_key,
-                            "musicid": token.music_id,
-                        }
+                        "param": param,
                     },
                     "comm": {
                         "tmeLoginType": token.login_type
