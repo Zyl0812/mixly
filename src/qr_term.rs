@@ -2,7 +2,11 @@
 
 use anyhow::{anyhow, bail, Context, Result};
 use qrcode::render::unicode::Dense1x2;
+use qrcode::types::Color;
 use qrcode::QrCode;
+
+/// QR 规范要求的静默区宽度（模块数）。QQ 返回的 PNG 无静默区，扫码器需要它。
+const QUIET_ZONE: u32 = 4;
 
 /// Print a QR payload to stdout.
 ///
@@ -48,6 +52,66 @@ fn print_text_as_qr(content: &str) -> Result<()> {
 
 /// Render a monochrome PNG QR as double-width block characters.
 fn print_png_as_blocks(png: &[u8]) -> Result<()> {
+    let grid = png_grid(png)?;
+    print_grid_as_blocks(&grid);
+    Ok(())
+}
+
+/// 用双全宽块字符打印模块网格（true = 深色模块）。
+fn print_grid_as_blocks(grid: &[Vec<bool>]) {
+    for row in grid {
+        let mut line = String::with_capacity(row.len() * 2);
+        for &dark in row {
+            line.push_str(if dark { "██" } else { "  " });
+        }
+        println!("{line}");
+    }
+}
+
+/// 把二维码内容渲染为模块网格（true = 深色模块），四周含静默区。
+///
+/// 供 TUI 等内嵌渲染使用（调用方自行决定字符/颜色）；终端打印仍走
+/// [`print_qr_payload`]。输入约定与打印版一致：
+/// - `data:image/png;base64,...`（netease-qq-music-api 对网易云/QQ 的返回）
+/// - 原始 URL / 文本（重新编码为二维码；B站扫码链接走这里）
+pub fn qr_payload_grid(payload: &str) -> Result<Vec<Vec<bool>>> {
+    let payload = payload.trim();
+    if payload.is_empty() {
+        bail!("二维码内容为空");
+    }
+
+    if let Some(rest) = payload.strip_prefix("data:image/png;base64,") {
+        let bytes = decode_base64(rest).context("解码二维码 PNG")?;
+        return png_grid(&bytes);
+    }
+    if let Some(rest) = payload.strip_prefix("data:image/") {
+        if let Some((_, b64)) = rest.split_once(";base64,") {
+            let bytes = decode_base64(b64).context("解码二维码图片")?;
+            return png_grid(&bytes);
+        }
+    }
+
+    text_grid(payload)
+}
+
+/// 文本内容 → 模块网格（含静默区）。
+fn text_grid(content: &str) -> Result<Vec<Vec<bool>>> {
+    let code = QrCode::new(content.as_bytes()).map_err(|e| anyhow!("生成二维码失败: {e}"))?;
+    let w = code.width();
+    let colors = code.into_colors();
+    let size = w + 2 * QUIET_ZONE as usize;
+    let mut grid = vec![vec![false; size]; size];
+    for y in 0..w {
+        for x in 0..w {
+            grid[y + QUIET_ZONE as usize][x + QUIET_ZONE as usize] =
+                colors[y * w + x] == Color::Dark;
+        }
+    }
+    Ok(grid)
+}
+
+/// 单色 PNG → 模块网格（含静默区；无静默区的图会在四周补上）。
+fn png_grid(png: &[u8]) -> Result<Vec<Vec<bool>>> {
     let img = image::load_from_memory(png)
         .context("解析二维码 PNG")?
         .to_luma8();
@@ -57,7 +121,7 @@ fn print_png_as_blocks(png: &[u8]) -> Result<()> {
     }
 
     // QQ Music's PNG has no quiet zone; scanners require four blank modules.
-    let padding = if has_dark_edge(&img) { 4 } else { 0 };
+    let padding = if has_dark_edge(&img) { QUIET_ZONE } else { 0 };
     let step = estimate_module_step(&img).max(1);
     let cols = if padding > 0 {
         estimate_edge_to_edge_modules(&img).unwrap_or_else(|| (w / step).max(1))
@@ -65,36 +129,19 @@ fn print_png_as_blocks(png: &[u8]) -> Result<()> {
         (w / step).max(1)
     };
     let rows = if padding > 0 { cols } else { (h / step).max(1) };
-    let blank_line = " ".repeat(((cols + padding * 2) * 2) as usize);
 
-    for _ in 0..padding {
-        println!("{blank_line}");
-    }
-
-    // Pair rows with half-block chars when possible for denser output;
-    // use full blocks for simplicity and scan reliability.
+    let total_cols = (cols + padding * 2) as usize;
+    let total_rows = (rows + padding * 2) as usize;
+    let mut grid = vec![vec![false; total_cols]; total_rows];
     for row in 0..rows {
-        let mut line = String::with_capacity(((cols + padding * 2) * 2) as usize);
-        line.push_str(&" ".repeat((padding * 2) as usize));
         for col in 0..cols {
             let x = ((2 * col + 1) * w / (2 * cols)).min(w - 1);
             let y = ((2 * row + 1) * h / (2 * rows)).min(h - 1);
-            let dark = img.get_pixel(x, y).0[0] < 128;
-            if dark {
-                line.push('█');
-                line.push('█');
-            } else {
-                line.push(' ');
-                line.push(' ');
-            }
+            grid[(row + padding) as usize][(col + padding) as usize] =
+                img.get_pixel(x, y).0[0] < 128;
         }
-        line.push_str(&" ".repeat((padding * 2) as usize));
-        println!("{line}");
     }
-    for _ in 0..padding {
-        println!("{blank_line}");
-    }
-    Ok(())
+    Ok(grid)
 }
 
 fn has_dark_edge(img: &image::GrayImage) -> bool {
@@ -271,5 +318,89 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn grid_from_text_payload_includes_quiet_zone() {
+        let grid = qr_payload_grid("https://music.163.com/login?codekey=abc123").unwrap();
+        let code = QrCode::new(b"https://music.163.com/login?codekey=abc123").unwrap();
+        let size = code.width() + 2 * QUIET_ZONE as usize;
+        assert_eq!(grid.len(), size);
+        assert!(grid.iter().all(|row| row.len() == size));
+        // 静默区全白，内容区与 qrcode 渲染一致
+        assert!(grid[..4].iter().all(|row| row.iter().all(|c| !*c)));
+        let colors = code.to_colors();
+        for y in 0..code.width() {
+            for x in 0..code.width() {
+                assert_eq!(
+                    grid[y + 4][x + 4],
+                    colors[y * code.width() + x] == Color::Dark
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn grid_from_png_data_uri_recovers_modules() {
+        // 无静默区的 QQ 风格 PNG：网格应补回静默区且模块逐一对应
+        let code = QrCode::with_error_correction_level(
+            b"https://c6.y.qq.com/base/fcgi-bin/u?__=123456789012",
+            EcLevel::L,
+        )
+        .unwrap();
+        let modules = code.width() as u32;
+        let size = 150u32;
+        let img = image::GrayImage::from_fn(size, size, |x, y| {
+            let col = (x * modules / size) as usize;
+            let row = (y * modules / size) as usize;
+            image::Luma([if code[(col, row)] == Color::Dark {
+                0
+            } else {
+                255
+            }])
+        });
+        let mut png = Vec::new();
+        image::DynamicImage::ImageLuma8(img)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let b64 = encode_base64_for_test(&png);
+        let payload = format!("data:image/png;base64,{b64}");
+
+        let grid = qr_payload_grid(&payload).unwrap();
+        let q = QUIET_ZONE as usize;
+        assert_eq!(grid.len(), modules as usize + 2 * q);
+        for row in 0..modules as usize {
+            for col in 0..modules as usize {
+                assert_eq!(
+                    grid[row + q][col + q],
+                    code[(col, row)] == Color::Dark,
+                    "module ({col},{row})",
+                );
+            }
+        }
+        // 补上的静默区必须全白（扫码器依赖它定位）
+        assert!(grid[..q].iter().all(|r| r.iter().all(|c| !*c)));
+    }
+
+    /// 测试用 base64 编码（与 decode_base64 配对验证 PNG 链路）。
+    fn encode_base64_for_test(bytes: &[u8]) -> String {
+        const TBL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for chunk in bytes.chunks(3) {
+            let b = [
+                chunk[0],
+                *chunk.get(1).unwrap_or(&0),
+                *chunk.get(2).unwrap_or(&0),
+            ];
+            out.push(TBL[(b[0] >> 2) as usize] as char);
+            out.push(TBL[(((b[0] & 0b11) << 4) | (b[1] >> 4)) as usize] as char);
+            if chunk.len() > 1 {
+                out.push(TBL[(((b[1] & 0b1111) << 2) | (b[2] >> 6)) as usize] as char);
+            }
+            if chunk.len() > 2 {
+                out.push(TBL[(b[2] & 0b111111) as usize] as char);
+            }
+        }
+        out
     }
 }

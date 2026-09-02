@@ -221,6 +221,25 @@ pub enum SessionStatus {
     NotLoggedIn,
 }
 
+/// 一次扫码登录会话：`url` 是二维码内容（交给 qr_term 渲染/展示），`key` 仅用于轮询。
+pub struct QrLoginSession {
+    pub url: String,
+    key: String,
+}
+
+/// 单轮扫码轮询结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QrPollState {
+    /// 扫码确认完成，凭证已保存到本机
+    Done,
+    /// 尚未扫码
+    Waiting,
+    /// 已扫码，等待手机确认
+    Scanned,
+    /// 二维码已过期，需要重新生成
+    Expired,
+}
+
 // ── 客户端 ───────────────────────────────────────────────────────────────
 
 /// Bilibili 私有接口客户端。遵循启动时注入的 `ALL_PROXY` 代理环境。
@@ -371,6 +390,45 @@ impl BilibiliClient {
     // ── 扫码登录 ──
 
     pub async fn login_qr(&self) -> Result<()> {
+        let session = self.login_qr_session().await?;
+
+        println!();
+        println!("======== 请使用【哔哩哔哩】App 扫码登录 ========");
+        if let Err(e) = crate::qr_term::print_qr_payload(&session.url) {
+            warn!(error = %e, "终端打印二维码失败");
+            println!("（终端绘制失败: {e}）");
+            println!("二维码内容: {}", session.url);
+        }
+        println!("==============================================");
+        println!("等待确认中…（Ctrl+C 取消）");
+        println!();
+
+        loop {
+            match self.poll_qr_login(&session).await? {
+                QrPollState::Done => {
+                    println!("登录成功（B站）。凭证仅保存在本机。");
+                    return Ok(());
+                }
+                QrPollState::Expired => {
+                    bail!("二维码已过期，请重新执行 mixly login --platform bilibili")
+                }
+                QrPollState::Scanned => {
+                    println!("已扫码，请在手机上确认登录…");
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                }
+                QrPollState::Waiting => {
+                    // 86101 未扫码等：继续轮询
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                }
+            }
+        }
+    }
+
+    /// 生成扫码登录会话：二维码内容（url）+ 轮询 key。
+    ///
+    /// 与 [`Self::poll_qr_login`] 搭配使用，调用方自行决定二维码的展示方式
+    ///（CLI 打印到终端，TUI 渲染进覆盖层）。
+    pub async fn login_qr_session(&self) -> Result<QrLoginSession> {
         let v = self
             .get_json(
                 &format!("{PASSPORT}/x/passport-login/web/qrcode/generate"),
@@ -390,39 +448,24 @@ impl BilibiliClient {
             .and_then(|k| k.as_str())
             .context("二维码生成响应缺少 qrcode_key")?
             .to_string();
+        Ok(QrLoginSession { url, key })
+    }
 
-        println!();
-        println!("======== 请使用【哔哩哔哩】App 扫码登录 ========");
-        if let Err(e) = crate::qr_term::print_qr_payload(&url) {
-            warn!(error = %e, "终端打印二维码失败");
-            println!("（终端绘制失败: {e}）");
-            println!("二维码内容: {url}");
-        }
-        println!("==============================================");
-        println!("等待确认中…（Ctrl+C 取消）");
-        println!();
-
-        loop {
-            let (v, cookies) = self.poll_qr(&key).await?;
-            self.check_body(&v)?;
-            let state = v["data"].get("code").and_then(|c| c.as_i64()).unwrap_or(-1);
-            match state {
-                0 => {
-                    let session = build_session_from_poll(&v["data"], &cookies)?;
-                    self.save_session(&session)?;
-                    println!("登录成功（B站）。凭证仅保存在本机。");
-                    return Ok(());
-                }
-                86038 => bail!("二维码已过期，请重新执行 mixly login --platform bilibili"),
-                86090 => {
-                    println!("已扫码，请在手机上确认登录…");
-                    tokio::time::sleep(Duration::from_secs(2)).await;
-                }
-                _ => {
-                    // 86101 未扫码等：继续轮询
-                    tokio::time::sleep(Duration::from_secs(2)).await;
-                }
+    /// 轮询一次二维码状态；确认完成（Done）时凭证已保存到本机。
+    pub async fn poll_qr_login(&self, session: &QrLoginSession) -> Result<QrPollState> {
+        let (v, cookies) = self.poll_qr(&session.key).await?;
+        self.check_body(&v)?;
+        let state = v["data"].get("code").and_then(|c| c.as_i64()).unwrap_or(-1);
+        match state {
+            0 => {
+                let s = build_session_from_poll(&v["data"], &cookies)?;
+                self.save_session(&s)?;
+                Ok(QrPollState::Done)
             }
+            86038 => Ok(QrPollState::Expired),
+            86090 => Ok(QrPollState::Scanned),
+            // 86101 未扫码等
+            _ => Ok(QrPollState::Waiting),
         }
     }
 
