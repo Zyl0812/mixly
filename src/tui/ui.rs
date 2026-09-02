@@ -1966,14 +1966,6 @@ mod tests {
         out
     }
 
-    #[test]
-    fn tmp_help_snapshot() {
-        let mut app = demo_app();
-        app.show_help = true;
-        let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
-        term.draw(|f| draw(f, &mut app)).unwrap();
-        panic!("\n{}", buffer_text(&term));
-    }
 
     /// ratatui 会在越界的 Rect 上 panic，而这里的布局全是手算的减法。
     /// 两种视图 × 各种终端尺寸 × 几个浮层组合都渲染一遍，跑得完就说明没算穿。
