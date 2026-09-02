@@ -169,13 +169,16 @@ impl MpvPlayer {
     }
 
     pub async fn snapshot(&self) -> Result<PlaybackSnapshot> {
-        let time_pos = self.get_number("time-pos").await.unwrap_or(0.0);
-        let duration = self.get_number("duration").await.unwrap_or(0.0);
-        let paused = self.get_bool("pause").await.unwrap_or(false);
+        let data = self
+            .get_properties(&["time-pos", "duration", "pause", "ao-volume", "eof-reached"])
+            .await?;
+        let time_pos = data[0].as_ref().and_then(Value::as_f64).unwrap_or(0.0);
+        let duration = data[1].as_ref().and_then(Value::as_f64).unwrap_or(0.0);
+        let paused = data[2].as_ref().and_then(Value::as_bool).unwrap_or(false);
         // ponytail: ao-volume 只在 AO 支持时可用（Windows wasapi、Linux pulse 都行，
         // ALSA 不行）。拿不到就是 None，界面显示「--」而不是编一个数出来。
-        let volume = self.get_number("ao-volume").await.ok();
-        let eof = self.get_bool("eof-reached").await.unwrap_or(false);
+        let volume = data[3].as_ref().and_then(Value::as_f64);
+        let eof = data[4].as_ref().and_then(Value::as_bool).unwrap_or(false);
         Ok(PlaybackSnapshot {
             time_pos,
             duration,
@@ -185,18 +188,51 @@ impl MpvPlayer {
         })
     }
 
-    async fn get_number(&self, prop: &str) -> Result<f64> {
-        let v = self.command(json!(["get_property", prop])).await?;
-        v.get("data")
-            .and_then(|d| d.as_f64().or_else(|| d.as_i64().map(|i| i as f64)))
-            .ok_or_else(|| anyhow!("property {prop} not a number: {v}"))
-    }
+    /// 一次连接内批量取多个属性，用 `request_id` 匹配响应，避免每个属性各开一条连接。
+    /// 某属性不可用（error != success）时对应位置为 `None`。
+    async fn get_properties(&self, props: &[&str]) -> Result<Vec<Option<Value>>> {
+        let mut stream = self.connect().await?;
+        let mut req = String::new();
+        for (i, prop) in props.iter().enumerate() {
+            let line = json!({ "command": ["get_property", prop], "request_id": i + 1 });
+            req.push_str(&line.to_string());
+            req.push('\n');
+        }
+        stream.write_all(req.as_bytes()).await?;
+        stream.flush().await?;
 
-    async fn get_bool(&self, prop: &str) -> Result<bool> {
-        let v = self.command(json!(["get_property", prop])).await?;
-        v.get("data")
-            .and_then(|d| d.as_bool())
-            .ok_or_else(|| anyhow!("property {prop} not a bool: {v}"))
+        let mut reader = BufReader::new(stream);
+        let mut results = vec![None; props.len()];
+        let mut got = 0;
+        let mut line = String::new();
+        for _ in 0..40 {
+            if got == props.len() {
+                break;
+            }
+            line.clear();
+            let n = reader.read_line(&mut line).await?;
+            if n == 0 {
+                bail!("mpv IPC closed");
+            }
+            let v: Value = match serde_json::from_str(line.trim()) {
+                Ok(v) => v,
+                Err(_) => continue,
+            };
+            let Some(id) = v.get("request_id").and_then(|i| i.as_u64()) else {
+                debug!(event = %line.trim(), "mpv event");
+                continue; // 没有 request_id 的事件行，忽略
+            };
+            let Some(idx) = (id as usize).checked_sub(1).filter(|&i| i < props.len()) else {
+                continue;
+            };
+            let ok = v.get("error").and_then(|e| e.as_str()) == Some("success");
+            results[idx] = if ok { v.get("data").cloned() } else { None };
+            got += 1;
+        }
+        if got != props.len() {
+            bail!("mpv: only got {got}/{} property responses", props.len());
+        }
+        Ok(results)
     }
 
     pub fn is_running(&mut self) -> bool {
