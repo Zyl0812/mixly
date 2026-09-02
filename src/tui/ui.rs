@@ -150,7 +150,7 @@ fn overlay_block(
         .border_style(border)
         .title(title)
         .title_bottom(Span::styled(footer, t::faint()))
-        .style(Style::default().bg(t::RAISED));
+        .style(Style::default().bg(t::RAISED()));
     let inner = block.inner(rect);
     f.render_widget(block, rect);
     inner
@@ -169,7 +169,7 @@ fn draw_header(f: &mut Frame, area: Rect, app: &App) {
     let mut left: Vec<Span> = vec![Span::styled(
         " MIXLY",
         Style::default()
-            .fg(t::ACCENT_DEEP)
+            .fg(t::ACCENT_DEEP())
             .add_modifier(Modifier::BOLD),
     )];
 
@@ -183,9 +183,9 @@ fn draw_header(f: &mut Frame, area: Rect, app: &App) {
         left.push(Span::styled(label, t::accent()));
         left.push(Span::styled(
             app.input_buffer.clone(),
-            Style::default().fg(t::TEXT),
+            Style::default().fg(t::TEXT()),
         ));
-        left.push(Span::styled("▏", Style::default().fg(t::ACCENT)));
+        left.push(Span::styled("▏", Style::default().fg(t::ACCENT())));
         left.push(Span::styled(hint, t::faint()));
     } else {
         // 三平台登录态压成一个点：● 已登录（鼠尾草绿），○ 未登录（浅灰）。
@@ -222,7 +222,7 @@ fn draw_header(f: &mut Frame, area: Rect, app: &App) {
 
 fn account_dot(ok: bool) -> Span<'static> {
     if ok {
-        Span::styled("●", Style::default().fg(t::SAGE))
+        Span::styled("●", Style::default().fg(t::SAGE()))
     } else {
         Span::styled("○", t::faint())
     }
@@ -351,7 +351,7 @@ fn draw_list_body(f: &mut Frame, area: Rect, app: &App, hits: &mut HitZones) {
                 .track_symbol(Some("│"))
                 .thumb_symbol("█")
                 .track_style(t::line())
-                .thumb_style(Style::default().fg(t::ACCENT)),
+                .thumb_style(Style::default().fg(t::ACCENT())),
             rows[3],
             &mut state,
         );
@@ -473,16 +473,16 @@ fn draw_table_header(f: &mut Frame, area: Rect, cols: &Cols) {
 /// 一行歌曲：▎ 12 [平台] 歌名 … 歌手 … 专辑 … 时长
 fn song_row(i: usize, s: &Song, cols: &Cols, selected: bool, playing: bool) -> Line<'static> {
     let marker = if selected {
-        Span::styled("▎", Style::default().fg(t::ACCENT))
+        Span::styled("▎", Style::default().fg(t::ACCENT()))
     } else if playing {
-        Span::styled("▸", Style::default().fg(t::ACCENT))
+        Span::styled("▸", Style::default().fg(t::ACCENT()))
     } else {
         Span::raw(" ")
     };
     let name_style = if selected || playing {
-        Style::default().fg(t::TEXT).add_modifier(Modifier::BOLD)
+        Style::default().fg(t::TEXT()).add_modifier(Modifier::BOLD)
     } else {
-        Style::default().fg(t::TEXT)
+        Style::default().fg(t::TEXT())
     };
     let sub_style = if selected { t::accent() } else { t::faint() };
 
@@ -490,9 +490,9 @@ fn song_row(i: usize, s: &Song, cols: &Cols, selected: bool, playing: bool) -> L
     let label = format!(" {} ", s.platform.label_zh());
     let pad = TAG_W.saturating_sub(str_width(&label));
     let tag_style = if selected {
-        Style::default().bg(t::ACCENT_TAG).fg(t::TEXT)
+        Style::default().bg(t::ACCENT_TAG()).fg(t::TEXT())
     } else {
-        Style::default().bg(t::TAG_BG).fg(t::DIM)
+        Style::default().bg(t::TAG_BG()).fg(t::DIM())
     };
 
     let artists = if s.artists.is_empty() {
@@ -611,7 +611,7 @@ fn build_queue_lines(songs: &[Song], cur: usize, width: u16) -> Vec<(Line<'stati
                             if active {
                                 t::bold_accent()
                             } else {
-                                Style::default().fg(t::TEXT)
+                                Style::default().fg(t::TEXT())
                             },
                         ),
                     ]),
@@ -690,7 +690,7 @@ fn normal_queue_row(i: usize, s: &Song, cur: usize, width: u16) -> (Line<'static
                     if playing {
                         t::bold_accent()
                     } else {
-                        Style::default().fg(t::TEXT)
+                        Style::default().fg(t::TEXT())
                     },
                 ),
             ],
@@ -720,7 +720,7 @@ fn part_queue_row(j: usize, s: &Song, cur: usize, last: bool, width: u16) -> (Li
                     if playing {
                         t::bold_accent()
                     } else {
-                        Style::default().fg(t::TEXT)
+                        Style::default().fg(t::TEXT())
                     },
                 ),
             ],
@@ -796,7 +796,7 @@ fn draw_parts_overlay(f: &mut Frame, area: Rect, app: &App) -> Option<OverlayZon
                         if selected {
                             t::bold_accent()
                         } else {
-                            Style::default().fg(t::TEXT)
+                            Style::default().fg(t::TEXT())
                         },
                     ),
                 ],
@@ -864,7 +864,7 @@ fn draw_add_picker_overlay(f: &mut Frame, area: Rect, app: &App) -> Option<Overl
                         if selected {
                             t::bold_accent()
                         } else {
-                            Style::default().fg(t::TEXT)
+                            Style::default().fg(t::TEXT())
                         },
                     ),
                 ],
@@ -932,7 +932,7 @@ fn draw_context_menu(f: &mut Frame, area: Rect, app: &App) -> Option<OverlayZone
                     if selected {
                         t::bold_accent()
                     } else {
-                        Style::default().fg(t::TEXT)
+                        Style::default().fg(t::TEXT())
                     },
                 ),
             ]))
@@ -1023,7 +1023,7 @@ fn draw_cover(f: &mut Frame, area: Rect, art: &[String]) {
     for row in art {
         lines.push(Line::from(Span::styled(
             format!(" {row}"),
-            Style::default().fg(t::ACCENT),
+            Style::default().fg(t::ACCENT()),
         )));
     }
     f.render_widget(Paragraph::new(lines), area);
@@ -1090,7 +1090,7 @@ fn now_playing_lines(
                 } else {
                     trunc(&name, inner)
                 },
-                Style::default().fg(t::TEXT).add_modifier(Modifier::BOLD),
+                Style::default().fg(t::TEXT()).add_modifier(Modifier::BOLD),
             ),
         ]),
         Line::from(vec![
@@ -1101,7 +1101,7 @@ fn now_playing_lines(
     lines.push(match tag {
         Some(tag) => Line::from(vec![
             Span::raw("  "),
-            Span::styled(tag, Style::default().bg(t::TAG_BG).fg(t::DIM)),
+            Span::styled(tag, Style::default().bg(t::TAG_BG()).fg(t::DIM())),
             Span::styled(
                 format!("  {}", trunc(&album, inner.saturating_sub(10))),
                 t::faint(),
@@ -1231,11 +1231,11 @@ fn draw_player(f: &mut Frame, area: Rect, app: &App, hits: &mut HitZones) {
         vec![
             Span::styled(
                 pause_icon(app.snap.paused),
-                Style::default().fg(t::ACCENT_DEEP),
+                Style::default().fg(t::ACCENT_DEEP()),
             ),
             Span::styled(
                 trunc(&name, (area.width / 3) as usize),
-                Style::default().fg(t::TEXT).add_modifier(Modifier::BOLD),
+                Style::default().fg(t::TEXT()).add_modifier(Modifier::BOLD),
             ),
             Span::raw("   "),
             Span::styled(trunc(&sub, (area.width / 2) as usize), t::dim()),
@@ -1315,9 +1315,9 @@ fn progress_spans(pos: f64, dur: f64, bar_w: usize) -> Vec<Span<'static>> {
         let head = ((bar_w - 1) as f64 * ratio).round() as usize;
         spans.push(Span::styled(
             "━".repeat(head),
-            Style::default().fg(t::ACCENT),
+            Style::default().fg(t::ACCENT()),
         ));
-        spans.push(Span::styled("●", Style::default().fg(t::ACCENT_DEEP)));
+        spans.push(Span::styled("●", Style::default().fg(t::ACCENT_DEEP())));
         spans.push(Span::styled("─".repeat(bar_w - 1 - head), t::line()));
     } else {
         spans.push(Span::raw(" ".repeat(bar_w)));
@@ -1336,7 +1336,10 @@ fn volume_spans(volume: Option<f64>) -> Vec<Span<'static>> {
             let on = ((v / 100.0) * VOL_CELLS as f64)
                 .round()
                 .clamp(0.0, VOL_CELLS as f64) as usize;
-            spans.push(Span::styled("▊".repeat(on), Style::default().fg(t::ACCENT)));
+            spans.push(Span::styled(
+                "▊".repeat(on),
+                Style::default().fg(t::ACCENT()),
+            ));
             spans.push(Span::styled("░".repeat(VOL_CELLS - on), t::line()));
             spans.push(Span::styled(format!(" {v:>3.0}%"), t::dim()));
         }
@@ -1376,8 +1379,8 @@ fn draw_login_overlay(f: &mut Frame, area: Rect, app: &App) -> Option<OverlayZon
     let text_w = inner.width.saturating_sub(2) as usize;
     for info in &app.login_infos {
         let (dot, state_style) = match info.state {
-            LoginState::LoggedIn => ("●", Style::default().fg(t::SAGE)),
-            LoginState::Expired => ("●", Style::default().fg(t::ACCENT_DEEP)),
+            LoginState::LoggedIn => ("●", Style::default().fg(t::SAGE())),
+            LoginState::Expired => ("●", Style::default().fg(t::ACCENT_DEEP())),
             LoginState::NotLoggedIn => ("○", t::faint()),
         };
         let mut head = vec![
@@ -1386,7 +1389,7 @@ fn draw_login_overlay(f: &mut Frame, area: Rect, app: &App) -> Option<OverlayZon
             Span::raw(" "),
             Span::styled(
                 cell(info.platform.label_zh(), 6),
-                Style::default().fg(t::TEXT).add_modifier(Modifier::BOLD),
+                Style::default().fg(t::TEXT()).add_modifier(Modifier::BOLD),
             ),
             Span::styled(info.state.label_zh(), state_style),
         ];
@@ -1513,7 +1516,7 @@ fn draw_settings_overlay(f: &mut Frame, area: Rect, app: &App) -> Option<Overlay
         let name_style = if selected {
             t::bold_accent()
         } else {
-            Style::default().fg(t::TEXT)
+            Style::default().fg(t::TEXT())
         };
         let mut spans = vec![
             Span::raw(format!(" {marker} ")),
@@ -1528,7 +1531,7 @@ fn draw_settings_overlay(f: &mut Frame, area: Rect, app: &App) -> Option<Overlay
                 spans.push(Span::styled(
                     app.prefer.label_zh(),
                     Style::default()
-                        .fg(t::SAGE_DEEP)
+                        .fg(t::SAGE_DEEP())
                         .add_modifier(Modifier::BOLD),
                 ));
                 spans.push(Span::styled(
@@ -1548,13 +1551,13 @@ fn draw_settings_overlay(f: &mut Frame, area: Rect, app: &App) -> Option<Overlay
                     (
                         "◌",
                         "扫码中（Enter 取消）",
-                        Style::default().fg(t::ACCENT_DEEP),
+                        Style::default().fg(t::ACCENT_DEEP()),
                     )
                 } else if logged {
                     (
                         "●",
                         "已登录（Enter 退出登录）",
-                        Style::default().fg(t::SAGE),
+                        Style::default().fg(t::SAGE()),
                     )
                 } else {
                     ("○", "未登录（Enter 扫码登录）", t::faint())
@@ -1686,7 +1689,7 @@ fn draw_help(f: &mut Frame, area: Rect) -> Option<OverlayZone> {
             Span::styled(
                 cell(k2, K_W),
                 Style::default()
-                    .fg(t::SAGE_DEEP)
+                    .fg(t::SAGE_DEEP())
                     .add_modifier(Modifier::BOLD),
             ),
             Span::styled(cell(d2, d2_w), t::dim()),

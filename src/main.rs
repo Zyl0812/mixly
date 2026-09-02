@@ -162,7 +162,7 @@ async fn async_main(
             cmd_playlist(Arc::new(api), &store, &paths, &cfg, action).await
         }
         Commands::Local { action } => cmd_local(&paths, &store, action),
-        Commands::Tui => cmd_tui(api, store, &cfg, proxy, prefer).await,
+        Commands::Tui => cmd_tui(api, store, &paths, &cfg, proxy, prefer).await,
         Commands::Config { action } => cmd_config(&paths, cfg, action),
         Commands::Status { .. } => unreachable!("status handled before runtime setup"),
         Commands::Skill { .. } => unreachable!("skill command handled before runtime setup"),
@@ -394,6 +394,11 @@ fn cmd_config(paths: &AppPaths, mut cfg: mixly::Config, action: ConfigCmd) -> Re
                 mask_proxy_url(&cfg.proxy.url)
             );
             println!("mpv: {}", cfg.player.mpv_path);
+            println!(
+                "主题: {} （{}）",
+                cfg.theme,
+                mixly::tui::theme::theme_file(&paths.theme_dir, &cfg.theme).display()
+            );
         }
         ConfigCmd::Prefer { platform } => {
             let p = parse_platform(&platform)?;
@@ -1191,10 +1196,14 @@ async fn cmd_playlist(
 async fn cmd_tui(
     api: ApiClient,
     store: PlaylistStore,
+    paths: &AppPaths,
     cfg: &mixly::Config,
     proxy: ProxyDecision,
     prefer: Platform,
 ) -> Result<()> {
+    // 加载 settings.json `theme` 指定的主题文件，之后 TUI 全程只读
+    let colors = mixly::tui::theme::load(&paths.theme_dir, &cfg.theme);
+    mixly::tui::theme::init(colors);
     // 未登录时不直接报错：交互选择登录网易云 / QQ / 两者。
     ensure_login_for_tui(&api).await?;
 

@@ -30,7 +30,7 @@ if (-not (Get-Command mpv -ErrorAction SilentlyContinue)) {
     } elseif (Get-Command scoop -ErrorAction SilentlyContinue) {
         scoop install mpv
     } else {
-        Write-Warning 'no winget/scoop found. install mpv from https://mpv.io/installation/, then set player.mpv_path in config.toml'
+        Write-Warning 'no winget/scoop found. install mpv from https://mpv.io/installation/, then set player.mpv_path in settings.json'
     }
 }
 

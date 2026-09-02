@@ -230,20 +230,26 @@ skill 里写清了规矩，所以 agent 不会瞎搞：
 | Linux | `~/.config/mixly/` |
 | macOS | `~/Library/Application Support/mixly/` |
 
-`config.toml` 示例：
+`settings.json` 示例：
 
-```toml
-[general]
-quality = "Exhigh"          # Standard | Higher | Exhigh | Lossless
-preferred_platform = "qq"   # qq | netease | bilibili
-
-[proxy]
-enabled = false
-url = "socks5://127.0.0.1:7890"
-
-[player]
-mpv_path = "mpv"
+```json
+{
+  "general": {
+    "quality": "Exhigh",
+    "preferred_platform": "qq"
+  },
+  "proxy": {
+    "enabled": false,
+    "url": "socks5://127.0.0.1:7890"
+  },
+  "player": { "mpv_path": "mpv" },
+  "theme": "organic"
+}
 ```
+
+`quality` 可选 Standard | Higher | Exhigh | Lossless，`preferred_platform` 可选 qq | netease | bilibili。
+
+TUI 主题：`theme` 字段指向配置目录下 `theme/<主题名>.theme.toml`。首次运行会自动写出 `theme/organic.theme.toml` 作为模板，复制改名后即可自定义；文件里只需覆盖想改的颜色（`[colors]` 下 14 个 `#rrggbb` 字段），其余回落到内置 organic 配色。
 
 登录凭证单独存在 `netease_token.json` / `qq_token.json` / `bilibili_token.json`（Bilibili 只保存最小 Cookie 字段）。播放状态快照在 `now-playing.json`，不含任何 token 或 URL。
 
@@ -267,9 +273,9 @@ mpv_path = "mpv"
 mixly --proxy socks5://127.0.0.1:7890 search "海阔天空"
 ```
 
-想长期生效就写进 `config.toml` 的 `[proxy]`（见[配置](#配置)），也可以直接让 Claude Code 帮你改这个文件。
+想长期生效就写进 `settings.json` 的 `proxy`（见[配置](#配置)），也可以直接让 Claude Code 帮你改这个文件。
 
-优先级：`--proxy` > `config.toml [proxy]` > `ALL_PROXY`/`HTTPS_PROXY`/`HTTP_PROXY` > 直连。
+优先级：`--proxy` > `settings.json proxy` > `ALL_PROXY`/`HTTPS_PROXY`/`HTTP_PROXY` > 直连。
 
 音频固定走 mixly 的本地中继（`127.0.0.1:<随机端口>/current`），所以即使 mpv / FFmpeg 本身不支持 SOCKS，SOCKS5 和 HTTPS CDN 也能正常工作。API 客户端与音频中继读取同一套代理设置。
 

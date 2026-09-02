@@ -232,20 +232,26 @@ Config directory (via `directories` crate):
 | Linux | `~/.config/mixly/` |
 | macOS | `~/Library/Application Support/mixly/` |
 
-`config.toml` example:
+`settings.json` example:
 
-```toml
-[general]
-quality = "Exhigh"          # Standard | Higher | Exhigh | Lossless
-preferred_platform = "qq"   # qq | netease | bilibili
-
-[proxy]
-enabled = false
-url = "socks5://127.0.0.1:7890"
-
-[player]
-mpv_path = "mpv"
+```json
+{
+  "general": {
+    "quality": "Exhigh",
+    "preferred_platform": "qq"
+  },
+  "proxy": {
+    "enabled": false,
+    "url": "socks5://127.0.0.1:7890"
+  },
+  "player": { "mpv_path": "mpv" },
+  "theme": "organic"
+}
 ```
+
+`quality`: Standard | Higher | Exhigh | Lossless; `preferred_platform`: qq | netease | bilibili.
+
+TUI theme: `theme` points to `theme/<name>.theme.toml` under the config directory. On first run the template `theme/organic.theme.toml` is written out — copy and rename it to customize; override only the colors you want (`[colors]`, 14 `#rrggbb` fields), the rest fall back to the built-in organic palette.
 
 Tokens are stored separately as `netease_token.json` / `qq_token.json` / `bilibili_token.json` (Bilibili stores only minimal Cookie fields). The playback snapshot lives in `now-playing.json` and contains no tokens or URLs.
 
@@ -269,9 +275,9 @@ Tokens are stored separately as `netease_token.json` / `qq_token.json` / `bilibi
 mixly --proxy socks5://127.0.0.1:7890 search "海阔天空"
 ```
 
-For a persistent setting, write it into `[proxy]` in `config.toml` (see [Configuration](#configuration)) — you can also just ask Claude Code to edit that file.
+For a persistent setting, write it into `proxy` in `settings.json` (see [Configuration](#configuration)) — you can also just ask Claude Code to edit that file.
 
-Priority: `--proxy` > `config.toml [proxy]` > `ALL_PROXY`/`HTTPS_PROXY`/`HTTP_PROXY` > direct.
+Priority: `--proxy` > `settings.json proxy` > `ALL_PROXY`/`HTTPS_PROXY`/`HTTP_PROXY` > direct.
 
 Audio always goes through mixly's local relay (`127.0.0.1:<ephemeral>/current`), so SOCKS5 and HTTPS CDN work even when mpv/FFmpeg cannot use SOCKS. The API clients and audio relay use the same resolved proxy.
 

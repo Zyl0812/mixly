@@ -15,6 +15,13 @@ pub struct Config {
     pub proxy: ProxyConfig,
     #[serde(default)]
     pub player: PlayerConfig,
+    /// TUI 主题名：对应 config_dir/theme/<theme>.theme.toml，缺省 organic（内置）
+    #[serde(default = "default_theme")]
+    pub theme: String,
+}
+
+fn default_theme() -> String {
+    "organic".into()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -101,6 +108,8 @@ pub struct AppPaths {
     pub config_dir: PathBuf,
     pub config_file: PathBuf,
     pub playlists_dir: PathBuf,
+    /// 主题文件目录：theme/<name>.theme.toml
+    pub theme_dir: PathBuf,
     pub netease_token: PathBuf,
     pub qq_token: PathBuf,
     /// Bilibili 扫码登录会话（仅保存必要 Cookie 字段，禁止写入日志）
@@ -117,8 +126,9 @@ impl AppPaths {
             .context("cannot resolve config directory for mixly")?;
         let config_dir = dirs.config_dir().to_path_buf();
         Ok(Self {
-            config_file: config_dir.join("config.toml"),
+            config_file: config_dir.join("settings.json"),
             playlists_dir: config_dir.join("playlists"),
+            theme_dir: config_dir.join("theme"),
             netease_token: config_dir.join("netease_token.json"),
             qq_token: config_dir.join("qq_token.json"),
             bilibili_token: config_dir.join("bilibili_token.json"),
@@ -131,6 +141,7 @@ impl AppPaths {
     pub fn ensure(&self) -> Result<()> {
         fs::create_dir_all(&self.config_dir)?;
         fs::create_dir_all(&self.playlists_dir)?;
+        fs::create_dir_all(&self.theme_dir)?;
         Ok(())
     }
 }
@@ -141,7 +152,7 @@ pub fn load_config(path: &Path) -> Result<Config> {
     }
     let text =
         fs::read_to_string(path).with_context(|| format!("read config {}", path.display()))?;
-    let cfg: Config = toml::from_str(&text).context("parse config.toml")?;
+    let cfg: Config = serde_json::from_str(&text).context("parse settings.json")?;
     Ok(cfg)
 }
 
@@ -149,7 +160,7 @@ pub fn save_config(path: &Path, cfg: &Config) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let text = toml::to_string_pretty(cfg).context("serialize config")?;
+    let text = serde_json::to_string_pretty(cfg).context("serialize config")?;
     fs::write(path, text).with_context(|| format!("write config {}", path.display()))?;
     Ok(())
 }
@@ -158,7 +169,7 @@ pub fn quality_from_config(cfg: &Config) -> Quality {
     Quality::parse(&cfg.general.quality).unwrap_or_default()
 }
 
-/// Proxy resolution order: CLI > config.toml [proxy] > env > direct.
+/// Proxy resolution order: CLI > settings.json [proxy] > env > direct.
 ///
 /// `cli_proxy`: from `--proxy`. Empty string means "explicit direct" is not used;
 /// `None` means CLI did not set proxy. When CLI provides a value it always wins.
