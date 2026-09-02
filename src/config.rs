@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::models::{Platform, Quality};
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
     #[serde(default)]
     pub general: GeneralConfig,
@@ -22,6 +22,17 @@ pub struct Config {
 
 fn default_theme() -> String {
     "organic".into()
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            general: GeneralConfig::default(),
+            proxy: ProxyConfig::default(),
+            player: PlayerConfig::default(),
+            theme: default_theme(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
