@@ -17,7 +17,7 @@
 use std::time::Instant;
 
 use ratatui::layout::{Constraint, Layout, Position, Rect};
-use ratatui::style::{Modifier, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
     Block, BorderType, Borders, Clear, List, ListItem, ListState, Paragraph, Scrollbar,
@@ -27,8 +27,8 @@ use ratatui::Frame;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::app::{
-    menu_actions, App, FocusPane, HitZones, InputMode, MenuAction, OverlayKind, OverlayZone,
-    RowZone, ViewMode,
+    menu_actions, App, HitZones, InputMode, MenuAction, OverlayKind, OverlayZone, RowZone,
+    SearchTab, SettingsItem, ViewMode, SETTINGS_ITEMS,
 };
 use super::logo;
 use super::theme as t;
@@ -117,6 +117,9 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     if app.show_login {
         hits.overlays.extend(draw_login_overlay(f, area, app));
     }
+    if app.show_settings {
+        hits.overlays.extend(draw_settings_overlay(f, area, app));
+    }
     // 右键菜单永远最顶层
     hits.overlays.extend(draw_context_menu(f, area, app));
     app.hits = hits;
@@ -170,14 +173,20 @@ fn draw_header(f: &mut Frame, area: Rect, app: &App) {
             .add_modifier(Modifier::BOLD),
     )];
 
-    if app.input_mode == InputMode::Search {
-        left.push(Span::styled("  搜索 › ", t::accent()));
+    if app.input_mode != InputMode::Normal {
+        let (label, hint) = match app.input_mode {
+            InputMode::Search => ("  搜索 › ", "  Enter 搜索 · Esc 取消"),
+            InputMode::CreatePlaylist => ("  新歌单 › ", "  Enter 创建 · Esc 取消"),
+            InputMode::RenamePlaylist => ("  重命名 › ", "  Enter 确认 · Esc 取消"),
+            InputMode::Normal => unreachable!(),
+        };
+        left.push(Span::styled(label, t::accent()));
         left.push(Span::styled(
             app.input_buffer.clone(),
             Style::default().fg(t::TEXT),
         ));
         left.push(Span::styled("▏", Style::default().fg(t::ACCENT)));
-        left.push(Span::styled("  Enter 搜索 · Esc 取消", t::faint()));
+        left.push(Span::styled(hint, t::faint()));
     } else {
         // 三平台登录态压成一个点：● 已登录（鼠尾草绿），○ 未登录（浅灰）。
         left.push(Span::styled("   网易云 ", t::faint()));
@@ -235,10 +244,10 @@ fn draw_hints(f: &mut Frame, area: Rect, app: &App) {
     f.render_widget(Block::default().style(t::strip()), area);
     let text = match app.view {
         ViewMode::List => {
-            " j / k 移动   Tab 切歌单   Enter 播放   d 删除   a 选歌单加入   p 分P面板   Q 队列   / 搜索   v 播放页   ? 全部快捷键"
+            " j / k 移动   Tab 切歌单   Enter 播放   d 删除   c/r 新建/重命名   a 选歌单加入   p 分P面板   Q 队列   s 设置   / 搜索   v 播放页   ? 全部快捷键"
         }
         ViewMode::Play => {
-            " 空格 暂停   n / N 切歌   h / l ±5s   + / - 音量   m 模式   v 列表   / 搜索   ? 全部快捷键"
+            " 空格 暂停   n / N 切歌   h / l ±5s   + / - 音量   m 模式   v 列表   s 设置   / 搜索   ? 全部快捷键"
         }
     };
     f.render_widget(
@@ -282,12 +291,12 @@ fn draw_list_body(f: &mut Frame, area: Rect, app: &App, hits: &mut HitZones) {
     ])
     .split(area);
 
-    hits.playlist_tabs = draw_playlist_tabs(f, rows[0], app);
+    draw_playlist_tabs(f, rows[0], app, hits);
     rule(f, rows[1]);
 
-    let searching = app.focus == FocusPane::Search && !app.search_results.is_empty();
+    let searching = app.searching();
     let songs: &[Song] = if searching {
-        &app.search_results
+        app.search_active()
     } else {
         app.playlists
             .get(app.playlist_cursor)
@@ -355,21 +364,49 @@ fn draw_list_body(f: &mut Frame, area: Rect, app: &App, hits: &mut HitZones) {
     });
 }
 
-/// 歌单标签行；正在看搜索结果时换成返回提示。
-/// 歌单标签行；正在看搜索结果时换成返回提示。返回各标签的命中区（搜索态为空）。
-fn draw_playlist_tabs(f: &mut Frame, area: Rect, app: &App) -> Vec<(Rect, usize)> {
-    if app.focus == FocusPane::Search && !app.search_results.is_empty() {
-        let line = spread(
-            vec![
-                Span::raw(" "),
-                Span::styled("搜索结果", t::bold_accent()),
-                Span::styled(format!("   {} 首", app.search_results.len()), t::faint()),
-            ],
-            vec![Span::styled("Esc 返回歌单 ", t::faint()), Span::raw(" ")],
-            area.width,
+/// 歌单标签行；正在看搜索结果时换成两个源标签（音乐 / B站）。
+/// 歌单与搜索源标签的命中区都写进 hits（各自只在对应状态下非空）。
+fn draw_playlist_tabs(f: &mut Frame, area: Rect, app: &App, hits: &mut HitZones) {
+    if app.searching() {
+        let hint = "Tab 切源 · Esc 返回歌单  ";
+        let mut spans = vec![Span::raw(" ")];
+        let mut used = 0usize;
+        for (tab, n) in [
+            (SearchTab::Music, app.search_results.music.len()),
+            (SearchTab::Bilibili, app.search_results.bilibili.len()),
+        ] {
+            let label = format!(" {} {} ", tab.label(), n);
+            let w = str_width(&label);
+            // 命中区与歌单标签同款：行首 1 格缩进 + 已排宽度（含 label 自带空格）
+            hits.search_tabs.push((
+                Rect {
+                    x: area.x + 1 + used as u16,
+                    y: area.y,
+                    width: w as u16,
+                    height: 1,
+                },
+                tab,
+            ));
+            used += w;
+            let sel = tab == app.search_tab;
+            spans.push(Span::styled(
+                label,
+                if sel {
+                    t::selected().add_modifier(Modifier::BOLD)
+                } else {
+                    t::dim()
+                },
+            ));
+        }
+        f.render_widget(
+            Paragraph::new(spread(
+                spans,
+                vec![Span::styled(hint, t::faint())],
+                area.width,
+            )),
+            area,
         );
-        f.render_widget(Paragraph::new(line), area);
-        return Vec::new();
+        return;
     }
 
     let hint = "Tab / ⇧Tab 切歌单  ";
@@ -377,7 +414,7 @@ fn draw_playlist_tabs(f: &mut Frame, area: Rect, app: &App) -> Vec<(Rect, usize)
 
     let mut spans = vec![Span::raw(" ")];
     let mut used = 0usize;
-    let mut zones = Vec::new();
+    hits.playlist_tabs.clear();
     for (i, p) in app.playlists.iter().enumerate() {
         let label = format!(" {} {} ", p.name, p.songs.len());
         let w = str_width(&label);
@@ -386,7 +423,7 @@ fn draw_playlist_tabs(f: &mut Frame, area: Rect, app: &App) -> Vec<(Rect, usize)
             break;
         }
         // 标签起点 = 行首 1 格缩进 + 已排标签宽（含 label 自带的左右空格，点边缘也算中）
-        zones.push((
+        hits.playlist_tabs.push((
             Rect {
                 x: area.x + 1 + used as u16,
                 y: area.y,
@@ -418,7 +455,6 @@ fn draw_playlist_tabs(f: &mut Frame, area: Rect, app: &App) -> Vec<(Rect, usize)
         )),
         area,
     );
-    zones
 }
 
 fn draw_table_header(f: &mut Frame, area: Rect, cols: &Cols) {
@@ -1423,17 +1459,183 @@ fn fmt_date(unix_secs: i64) -> String {
     format!("{y:04}-{m:02}-{d:02}")
 }
 
+// ── 设置浮层（s 打开 / s 或 Esc 关闭）────────────────────────────────────
+
+/// 二维码相邻两行模块 → 一行半块字符（每个模块两格宽）。
+/// 调用方需以「黑前景 + 白背景」的样式绘制，极性才对（深模块黑、浅模块白）。
+fn qr_half_block_line(top: &[bool], bottom: Option<&[bool]>) -> String {
+    let mut s = String::with_capacity(top.len() * 4);
+    for (i, &t) in top.iter().enumerate() {
+        let b = bottom.and_then(|row| row.get(i)).copied().unwrap_or(false);
+        let ch = match (t, b) {
+            (true, true) => '█',
+            (true, false) => '▀',
+            (false, true) => '▄',
+            (false, false) => ' ',
+        };
+        s.push(ch);
+        s.push(ch);
+    }
+    s
+}
+
+/// 设置页：优先平台切换 + 三平台登录行（扫码二维码直接画在浮层里）+ 只读代理状态。
+fn draw_settings_overlay(f: &mut Frame, area: Rect, app: &App) -> Option<OverlayZone> {
+    let grid = app.qr_login.as_ref().and_then(|q| q.grid.as_ref());
+    let qr_cols = grid
+        .and_then(|g| g.first())
+        .map(|row| row.len() as u16 * 2)
+        .unwrap_or(0);
+    let qr_rows = grid.map(|g| (g.len() as u16).div_ceil(2)).unwrap_or(0);
+    // 文字区行数：空行 + 4 个选项 + 空行 + 只读信息
+    let text_rows: u16 = 7;
+    // 扫码区：空行 + 标题 + 状态行 + 二维码
+    // 扫码区：空行 + 标题/状态行 + 二维码
+    let qr_extra: u16 = match app.qr_login {
+        Some(_) => 2 + qr_rows,
+        None => 0,
+    };
+    let h = (text_rows + qr_extra + 2).min(area.height.saturating_sub(2));
+    let w = 56.max(qr_cols + 6).min(area.width.saturating_sub(4));
+    let rect = centered_rect(area, w, h, 30, 8)?;
+    let inner = overlay_block(
+        f,
+        rect,
+        Span::styled(" 设置 ", t::bold_accent()),
+        " j/k 移动 · Enter 切换/执行 · s 或 Esc 关闭 ",
+        t::line(),
+    );
+
+    let mut lines: Vec<Line> = vec![Line::raw("")];
+    for (i, item) in SETTINGS_ITEMS.iter().enumerate() {
+        let selected = i == app.settings_cursor;
+        let marker = if selected { "▸" } else { " " };
+        let name_style = if selected {
+            t::bold_accent()
+        } else {
+            Style::default().fg(t::TEXT)
+        };
+        let mut spans = vec![
+            Span::raw(format!(" {marker} ")),
+            match item {
+                SettingsItem::Prefer => Span::styled("优先平台", name_style),
+                SettingsItem::Login(p) => Span::styled(format!("{}登录", p.label_zh()), name_style),
+            },
+            Span::raw("   "),
+        ];
+        match item {
+            SettingsItem::Prefer => {
+                spans.push(Span::styled(
+                    app.prefer.label_zh(),
+                    Style::default()
+                        .fg(t::SAGE_DEEP)
+                        .add_modifier(Modifier::BOLD),
+                ));
+                spans.push(Span::styled(
+                    "  （Enter 切换 qq → netease → bilibili）",
+                    t::faint(),
+                ));
+            }
+            SettingsItem::Login(p) => {
+                let logged = match p {
+                    Platform::Netease => app.login_netease,
+                    Platform::Qq => app.login_qq,
+                    Platform::Bilibili => app.login_bilibili,
+                    Platform::Local => true,
+                };
+                let scanning = app.qr_login.as_ref().is_some_and(|q| &q.platform == p);
+                let (dot, state, style) = if scanning {
+                    (
+                        "◌",
+                        "扫码中（Enter 取消）",
+                        Style::default().fg(t::ACCENT_DEEP),
+                    )
+                } else if logged {
+                    (
+                        "●",
+                        "已登录（Enter 退出登录）",
+                        Style::default().fg(t::SAGE),
+                    )
+                } else {
+                    ("○", "未登录（Enter 扫码登录）", t::faint())
+                };
+                spans.push(Span::styled(dot, style));
+                spans.push(Span::styled(format!(" {state}"), style));
+                if let Some(account) = app
+                    .login_infos
+                    .iter()
+                    .find(|info| &info.platform == p)
+                    .and_then(|info| info.account.as_ref())
+                {
+                    spans.push(Span::styled(format!("  账号 {account}"), t::dim()));
+                }
+            }
+        }
+        lines.push(Line::from(spans));
+    }
+
+    lines.push(Line::raw(""));
+    lines.push(Line::from(vec![Span::styled(
+        format!(
+            "  代理 {} · 音质 {}（只读；改代理请退出后执行 mixly config）",
+            if app.proxy_active {
+                "已启用"
+            } else {
+                "未启用（直连）"
+            },
+            app.quality.as_str()
+        ),
+        t::faint(),
+    )]));
+
+    // 二维码在 Paragraph 文本之后直接按字符画进缓冲区（黑块白底，扫码器友好）
+    if let Some(qr) = &app.qr_login {
+        let app_name = match qr.platform {
+            Platform::Netease => "网易云音乐",
+            Platform::Qq => "QQ 音乐",
+            Platform::Bilibili => "哔哩哔哩",
+            Platform::Local => "本地",
+        };
+        lines.push(Line::raw(""));
+        lines.push(Line::from(vec![Span::styled(
+            format!("  请使用【{app_name}】App 扫码登录 —— {}", qr.note),
+            t::accent(),
+        )]));
+    }
+    let text_len = lines.len() as u16;
+    f.render_widget(Paragraph::new(lines), inner);
+
+    if let Some(grid) = grid {
+        let qr_style = Style::default().fg(Color::Black).bg(Color::White);
+        let buf = f.buffer_mut();
+        let ox = inner.x + inner.width.saturating_sub(qr_cols) / 2;
+        let oy = inner.y + text_len;
+        let mut row = 0usize;
+        while row < grid.len() {
+            let y = oy + (row / 2) as u16;
+            if y >= inner.y + inner.height {
+                break; // 终端太矮：截断绘制（状态行仍提示可操作）
+            }
+            let line = qr_half_block_line(&grid[row], grid.get(row + 1).map(|r| r.as_slice()));
+            buf.set_string(ox, y, line, qr_style);
+            row += 2;
+        }
+    }
+
+    Some(OverlayZone {
+        kind: OverlayKind::Settings,
+        rect,
+        rows: None,
+    })
+}
+
 // ── 帮助浮层（? 打开 / ? 或 Esc 关闭）────────────────────────────────────
 
 fn draw_help(f: &mut Frame, area: Rect) -> Option<OverlayZone> {
-    let w = 64.min(area.width.saturating_sub(4));
-    let h = 21.min(area.height.saturating_sub(2));
-    let rect = centered_rect(area, w, h, 0, 0)?;
-
-    let rows: [(&str, &str, &str, &str); 12] = [
+    let rows: [(&str, &str, &str, &str); 13] = [
         ("j / k", "上下移动", "/", "搜索三平台"),
-        ("Tab", "切歌单/分P焦点", "a", "选歌单加入"),
-        ("⇧Tab", "上一个歌单", "A", "整个视频选歌单加入"),
+        ("Tab", "切歌单/搜索源/分P焦点", "a", "选歌单加入"),
+        ("⇧Tab", "上一个歌单/搜索源", "A", "整个视频选歌单加入"),
         ("d / D", "删歌 / 删歌单(二确认)", "右键", "上下文菜单"),
         ("Enter", "播放选中", "K / J", "歌单内调序"),
         ("空格", "暂停 / 继续", "Q", "播放队列浮层"),
@@ -1445,25 +1647,25 @@ fn draw_help(f: &mut Frame, area: Rect) -> Option<OverlayZone> {
             "循环模式（可点/右键选）",
         ),
         ("+ / -", "音量 ±5（可点音量格）", "v", "列表 / 播放页"),
-        ("L", "登录状态", "单击", "选中歌曲/分P/标签"),
-        ("双击", "播放歌曲/分P", "滚轮", "滚动列表"),
+        ("L", "登录状态", "s", "设置（优先平台/扫码登录）"),
+        ("双击", "播放歌曲/分P", "单击", "选中歌曲/分P/标签"),
+        ("滚轮", "滚动列表", "c / r", "新建 / 重命名歌单"),
         ("Esc / q", "返回歌单 / 退出", "", ""),
     ];
-    let mut lines: Vec<Line> = vec![Line::raw("")];
-    for (k1, d1, k2, d2) in rows {
-        lines.push(Line::from(vec![
-            Span::raw("  "),
-            Span::styled(format!("{k1:<8}"), t::bold_accent()),
-            Span::styled(format!("{d1:<18}"), t::dim()),
-            Span::styled(
-                format!("{k2:<8}"),
-                Style::default()
-                    .fg(t::SAGE_DEEP)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(d2.to_string(), t::dim()),
-        ]));
-    }
+
+    // 列宽按显示宽度（中文占 2 格）计：cell() 负责截断 + 补齐，
+    // 不能用 `{:<w$}` —— 它按字符数补，中文会把列顶歪。
+    const K_W: usize = 8; // 按键列
+    const D_W: usize = 24; // 说明列（最长「删歌 / 删歌单(二确认)」23 格）
+    const INDENT: &str = "  ";
+    const GAP: &str = "  "; // 左右两组之间的间隔
+    const D2_W: usize = 26; // 右说明列（最长「设置（优先平台/扫码登录）」25 格）
+
+    let prefix_w = INDENT.len() + K_W + D_W + GAP.len() + K_W;
+    let w = ((prefix_w + D2_W + 2) as u16).min(area.width.saturating_sub(4)); // +2 边框
+    let h = (rows.len() as u16 + 3).min(area.height.saturating_sub(2)); // 顶部空行 + 上下边框
+    let rect = centered_rect(area, w, h, 0, 0)?;
+
     let inner = overlay_block(
         f,
         rect,
@@ -1471,6 +1673,25 @@ fn draw_help(f: &mut Frame, area: Rect) -> Option<OverlayZone> {
         " ? 或 Esc 关闭 ",
         t::line(),
     );
+
+    // 终端太窄时右说明列跟着收缩，绝不顶破边框
+    let d2_w = (inner.width as usize).saturating_sub(prefix_w);
+    let mut lines: Vec<Line> = vec![Line::raw("")];
+    for (k1, d1, k2, d2) in rows {
+        lines.push(Line::from(vec![
+            Span::raw(INDENT),
+            Span::styled(cell(k1, K_W), t::bold_accent()),
+            Span::styled(cell(d1, D_W), t::dim()),
+            Span::raw(GAP),
+            Span::styled(
+                cell(k2, K_W),
+                Style::default()
+                    .fg(t::SAGE_DEEP)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(cell(d2, d2_w), t::dim()),
+        ]));
+    }
     f.render_widget(Paragraph::new(lines), inner);
     Some(OverlayZone {
         kind: OverlayKind::Help,
@@ -1625,6 +1846,7 @@ mod tests {
     use super::*;
     use crate::models::{LoginState, LyricsState, Platform, PlatformLoginInfo, Playlist, Quality};
     use crate::playlist::PlayQueue;
+    use crate::tui::app::FocusPane;
     use ratatui::backend::TestBackend;
     use ratatui::Terminal;
 
@@ -1668,7 +1890,11 @@ mod tests {
             ],
             playlist_cursor: 0,
             song_cursor: 1,
-            search_results: vec![song("搜索命中", Platform::Qq)],
+            search_results: crate::tui::app::SearchResults {
+                music: vec![song("搜索命中", Platform::Qq)],
+                bilibili: Vec::new(),
+            },
+            search_tab: crate::tui::app::SearchTab::Music,
             search_cursor: 0,
             focus: FocusPane::Songs,
             input_mode: InputMode::Normal,
@@ -1702,6 +1928,10 @@ mod tests {
             load_task: None,
             load_generation: 0,
             show_help: false,
+            show_settings: false,
+            settings_cursor: 0,
+            prefer: Platform::Qq,
+            qr_login: None,
             parts: None,
             parts_cursor: 0,
             parts_focused: false,
@@ -1731,6 +1961,15 @@ mod tests {
             out.push('\n');
         }
         out
+    }
+
+    #[test]
+    fn tmp_help_snapshot() {
+        let mut app = demo_app();
+        app.show_help = true;
+        let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        term.draw(|f| draw(f, &mut app)).unwrap();
+        panic!("\n{}", buffer_text(&term));
     }
 
     /// ratatui 会在越界的 Rect 上 panic，而这里的布局全是手算的减法。
@@ -2100,6 +2339,41 @@ mod tests {
         assert_eq!(rows.index_at(rows.area.x + 5, rows.area.y + 1), Some(1));
     }
 
+    /// 搜索态：标签行换成「音乐 / B站」两个源标签，各自带命中区，可点击切源。
+    #[test]
+    fn search_view_shows_two_source_tabs_with_hit_zones() {
+        let mut app = demo_app();
+        app.focus = FocusPane::Search;
+        app.search_results.bilibili = vec![song("B站视频", Platform::Bilibili)];
+        let mut term = Terminal::new(TestBackend::new(120, 34)).unwrap();
+        term.draw(|f| draw(f, &mut app)).unwrap();
+
+        // 两个源标签命中区，顺序固定 音乐 → B站
+        assert_eq!(app.hits.search_tabs.len(), 2);
+        assert_eq!(app.hits.search_tabs[0].1, SearchTab::Music);
+        assert_eq!(app.hits.search_tabs[1].1, SearchTab::Bilibili);
+        // 搜索态不记录歌单标签命中区
+        assert!(app.hits.playlist_tabs.is_empty());
+
+        let buf = term.backend().buffer();
+        let tab_text = |i: usize| {
+            let (rect, _) = app.hits.search_tabs[i];
+            (rect.x..rect.x + rect.width)
+                .map(|x| buf[(x, rect.y)].symbol())
+                .collect::<String>()
+                .replace(' ', "")
+        };
+        assert!(tab_text(0).contains("音乐"), "音乐标签: {}", tab_text(0));
+        assert!(tab_text(1).contains("B站"), "B站标签: {}", tab_text(1));
+
+        // 主列表显示当前源（音乐）的 1 首结果；切到 B站 源后换内容
+        assert_eq!(app.hits.song_rows.unwrap().len, 1);
+        app.search_tab = SearchTab::Bilibili;
+        term.draw(|f| draw(f, &mut app)).unwrap();
+        let text = buffer_text(&term);
+        assert!(text.contains("B站视频"), "切源后应显示 B站 结果");
+    }
+
     #[test]
     fn progress_hit_rect_covers_the_knob_in_both_views() {
         for view in [ViewMode::List, ViewMode::Play] {
@@ -2215,5 +2489,54 @@ mod tests {
         assert_eq!(fmt_time(73.4), "1:13");
         assert_eq!(fmt_ms(Some(269_000)), "4:29");
         assert_eq!(fmt_ms(None), "--:--");
+    }
+
+    #[test]
+    fn qr_half_block_line_pairs_rows() {
+        // 上下都深 → █；上深下浅 → ▀；上浅下深 → ▄；都浅 → 空格。每模块两格宽。
+        assert_eq!(qr_half_block_line(&[true], Some(&[true])), "██");
+        assert_eq!(qr_half_block_line(&[true], Some(&[false])), "▀▀");
+        assert_eq!(qr_half_block_line(&[false], Some(&[true])), "▄▄");
+        assert_eq!(qr_half_block_line(&[false], Some(&[false])), "  ");
+        // 奇数行尾（无下行）按浅处理
+        assert_eq!(qr_half_block_line(&[true, false], None), "▀▀  ");
+    }
+
+    #[test]
+    fn settings_overlay_lists_items_and_proxy() {
+        let mut app = demo_app();
+        app.show_settings = true;
+        app.login_netease = true;
+        app.login_qq = false;
+        app.proxy_active = true;
+        let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        term.draw(|f| draw(f, &mut app)).unwrap();
+        let text = buffer_text(&term);
+        assert!(text.contains("设置"), "{text}");
+        assert!(text.contains("优先平台"), "{text}");
+        assert!(text.contains("网易云登录"), "{text}");
+        assert!(text.contains("QQ登录"), "{text}");
+        assert!(text.contains("B站登录"), "{text}");
+        assert!(text.contains("已登录（Enter 退出登录）"), "{text}");
+        assert!(text.contains("未登录（Enter 扫码登录）"), "{text}");
+        assert!(text.contains("代理 已启用"), "{text}");
+        assert!(
+            app.hits
+                .overlays
+                .iter()
+                .any(|z| z.kind == OverlayKind::Settings),
+            "设置浮层应登记命中区"
+        );
+    }
+
+    #[test]
+    fn settings_overlay_renders_at_any_terminal_size() {
+        for (w, h) in [(120u16, 40u16), (80, 24), (60, 15), (40, 10), (20, 8)] {
+            let mut app = demo_app();
+            app.show_settings = true;
+            let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+            term.draw(|f| draw(f, &mut app))
+                .unwrap_or_else(|e| panic!("{w}x{h} 设置浮层渲染失败: {e}"));
+        }
     }
 }

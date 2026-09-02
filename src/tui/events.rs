@@ -29,6 +29,10 @@ pub enum AppEvent {
     DeleteSong,
     /// D：删除当前歌单（二次确认）
     DeletePlaylist,
+    /// c：新建歌单（弹出名称输入框）
+    CreatePlaylist,
+    /// r：重命名当前歌单（输入框预填当前名称）
+    RenamePlaylist,
     VolumeUp,
     VolumeDown,
     SeekForward,
@@ -77,6 +81,8 @@ pub enum AppEvent {
     ToggleLogin,
     /// ?：快捷键浮层
     ToggleHelp,
+    /// s：设置浮层（优先平台 / 扫码登录 / 代理状态）
+    ToggleSettings,
     Char(char),
     Backspace,
     Tick,
@@ -151,6 +157,8 @@ fn map_key_normal(key: KeyEvent) -> AppEvent {
         KeyCode::Char('K') => AppEvent::MoveSongUp,
         KeyCode::Char('d') => AppEvent::DeleteSong,
         KeyCode::Char('D') => AppEvent::DeletePlaylist,
+        KeyCode::Char('c') => AppEvent::CreatePlaylist,
+        KeyCode::Char('r') => AppEvent::RenamePlaylist,
         KeyCode::Enter => AppEvent::Enter,
         KeyCode::Char(' ') => AppEvent::Space,
         KeyCode::Char('n') => AppEvent::Next,
@@ -168,6 +176,7 @@ fn map_key_normal(key: KeyEvent) -> AppEvent {
         KeyCode::Char('Q') => AppEvent::ToggleQueue,
         KeyCode::Char('L') => AppEvent::ToggleLogin,
         KeyCode::Char('?') => AppEvent::ToggleHelp,
+        KeyCode::Char('s') => AppEvent::ToggleSettings,
         KeyCode::Tab => AppEvent::NextPlaylist,
         KeyCode::BackTab => AppEvent::PrevPlaylist,
         KeyCode::Backspace => AppEvent::Backspace,
@@ -196,6 +205,9 @@ mod tests {
         assert_eq!(map_key_normal(key('A')), AppEvent::AddAll);
         assert_eq!(map_key_normal(key('d')), AppEvent::DeleteSong);
         assert_eq!(map_key_normal(key('D')), AppEvent::DeletePlaylist);
+        assert_eq!(map_key_normal(key('c')), AppEvent::CreatePlaylist);
+        assert_eq!(map_key_normal(key('r')), AppEvent::RenamePlaylist);
+        assert_eq!(map_key_normal(key('s')), AppEvent::ToggleSettings);
     }
 
     /// 方案 C：Tab 从「切焦点」改成「切歌单」，⇧Tab 反向。
