@@ -3,9 +3,6 @@
 //! 终端格宽高比约 1:2，一个盲文字符正好是 2×4 点阵，因此每格对应图像里
 //! 2（宽）×4（高）个正方形像素块，按点位组合成 U+2800 起的盲文字符。
 //! 相比半格块渲染，分辨率在两个方向上各提升一倍（合计 4 倍）。
-//! `ascii=true` 时回退为等宽字体常见的半格块采样（`#` `"` `_` 空格），
-//! 用于终端字体不含盲文字形的场景。
-
 use std::sync::{Mutex, OnceLock};
 
 static PNG: &[u8] = include_bytes!("logo.png");
@@ -13,12 +10,8 @@ static PNG: &[u8] = include_bytes!("logo.png");
 /// 盲文点判定为「有墨」的最低覆盖率。线条断裂就调低，噪点多就调高。
 const INK_COVERAGE: f64 = 0.20; // ponytail: 经验值旋钮，点比半格块小很多，阈值相应调低
 
-/// ASCII 回退模式（半格采样）判定为「有墨」的最低覆盖率。
-const ASCII_INK_COVERAGE: f64 = 0.30; // ponytail: 经验值旋钮，观感不对时微调
-
 /// `render()` 结果缓存的一格：(参数, 渲染结果)。
-type RenderCache = Option<((u16, u16, bool), Vec<String>)>;
-
+type RenderCache = Option<((u16, u16), Vec<String>)>;
 /// 渲染出的字符画最大列数（再宽也没有更多细节，只会占掉歌词空间）。
 const MAX_COLS: u16 = 44;
 
@@ -75,8 +68,7 @@ fn mask() -> Option<&'static Mask> {
 }
 
 /// 在 `max_w` 列 × `max_h` 行内渲染 logo；区域太小返回空。
-/// `ascii` 为 true 时用纯 ASCII 半格采样（字体不含盲文字形时的回退）。
-pub fn render(max_w: u16, max_h: u16, ascii: bool) -> Vec<String> {
+pub fn render(max_w: u16, max_h: u16) -> Vec<String> {
     let Some(m) = mask() else {
         return Vec::new();
     };
@@ -86,7 +78,7 @@ pub fn render(max_w: u16, max_h: u16, ascii: bool) -> Vec<String> {
 
     // 参数不变时（每 200ms 重绘 + 每次鼠标事件都会调用）直接复用上次结果。
     static CACHE: Mutex<RenderCache> = Mutex::new(None);
-    let key = (max_w, max_h, ascii);
+    let key = (max_w, max_h);
     let mut cache = CACHE.lock().unwrap();
     if let Some((cached_key, art)) = cache.as_ref() {
         if *cached_key == key {
@@ -94,11 +86,7 @@ pub fn render(max_w: u16, max_h: u16, ascii: bool) -> Vec<String> {
         }
     }
 
-    let out = if ascii {
-        render_ascii(m, max_w, max_h)
-    } else {
-        render_braille(m, max_w, max_h)
-    };
+    let out = render_braille(m, max_w, max_h);
     *cache = Some((key, out.clone()));
     out
 }
@@ -138,38 +126,6 @@ fn render_braille(m: &Mask, max_w: u16, max_h: u16) -> Vec<String> {
     out
 }
 
-/// ASCII 回退模式：每格对应 1×2 的像素块，上下半格分别用 `#` `"` `_` 空格表示。
-fn render_ascii(m: &Mask, max_w: u16, max_h: u16) -> Vec<String> {
-    let max_w = max_w.min(MAX_COLS) as f64;
-    let max_h = max_h as f64;
-    // s = 每列对应的图像像素数；每行对应 2s（格子 1:2）
-    let s = (m.w as f64 / max_w)
-        .max(m.h as f64 / (2.0 * max_h))
-        .max(1.0);
-    let cols = ((m.w as f64 / s) as u32).max(1);
-    let rows = ((m.h as f64 / (2.0 * s)).ceil() as u32).max(1);
-
-    let mut out = Vec::with_capacity(rows as usize);
-    for row in 0..rows {
-        let mut line = String::with_capacity(cols as usize);
-        for col in 0..cols {
-            let xa = col as f64 * s;
-            let xb = xa + s;
-            let ya = row as f64 * 2.0 * s;
-            let top = coverage(m, xa, xb, ya, ya + s) >= ASCII_INK_COVERAGE;
-            let bot = coverage(m, xa, xb, ya + s, ya + 2.0 * s) >= ASCII_INK_COVERAGE;
-            line.push(match (top, bot) {
-                (true, true) => '#',
-                (true, false) => '"',
-                (false, true) => '_',
-                (false, false) => ' ',
-            });
-        }
-        out.push(line);
-    }
-    out
-}
-
 /// 像素块内的墨覆盖率（越界部分按图像边缘截断）。
 fn coverage(m: &Mask, x0: f64, x1: f64, y0: f64, y1: f64) -> f64 {
     let xa = x0 as u32;
@@ -203,7 +159,7 @@ mod tests {
 
     #[test]
     fn render_fits_and_uses_braille() {
-        let art = render(60, 30, false);
+        let art = render(60, 30);
         assert!(!art.is_empty());
         for row in &art {
             assert!(row.chars().count() <= 60, "row too wide: {}", row.len());
@@ -217,33 +173,24 @@ mod tests {
     }
 
     #[test]
-    fn ascii_mode_is_pure_ascii() {
-        let art = render(60, 30, true);
-        assert!(!art.is_empty());
-        for row in &art {
-            assert!(row.is_ascii(), "非 ASCII 行: {row}");
-        }
-    }
-
-    #[test]
     fn tiny_area_renders_nothing() {
-        assert!(render(10, 5, false).is_empty());
-        assert!(render(0, 0, true).is_empty());
+        assert!(render(10, 5).is_empty());
+        assert!(render(0, 0).is_empty());
     }
 
     #[test]
     fn render_caches_by_params() {
-        let a1 = render(60, 30, false);
-        let a2 = render(60, 30, false);
+        let a1 = render(60, 30);
+        let a2 = render(60, 30);
         assert_eq!(a1, a2, "同参数应命中缓存返回相同结果");
-        let a3 = render(40, 20, false);
+        let a3 = render(40, 20);
         assert_ne!(a1.len(), a3.len(), "换参数应重算出不同尺寸");
     }
 
     #[test]
     fn aspect_roughly_preserved() {
-        // 原图接近方形 → 格子 1:2，列数 ≈ 2 × 行数（与半格块时代一致）
-        let art = render(60, 30, false);
+        // 原图接近方形 → 格子 1:2，列数 ≈ 2 × 行数
+        let art = render(60, 30);
         let w = art_width(&art) as f64;
         let h = art.len() as f64;
         assert!((w / (2.0 * h) - 1.0).abs() < 0.4, "w={w} h={h}");
@@ -252,7 +199,7 @@ mod tests {
     #[test]
     #[ignore]
     fn dump_braille() {
-        for line in render(44, 20, false) {
+        for line in render(44, 20) {
             println!("{line}");
         }
     }

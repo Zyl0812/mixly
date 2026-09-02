@@ -71,8 +71,6 @@ pub enum AppEvent {
     PrevPlaylist,
     /// v：列表模式 ⇄ 播放页
     ToggleView,
-    /// b：播放页封面 Unicode 块 ⇄ 纯 ASCII
-    ToggleLogoStyle,
     /// Q：播放队列面板
     ToggleQueue,
     /// L：登录状态浮层（检查三平台凭证与有效性）
@@ -167,7 +165,6 @@ fn map_key_normal(key: KeyEvent) -> AppEvent {
         KeyCode::Left | KeyCode::Char('h') => AppEvent::SeekBack,
         KeyCode::Char('m') => AppEvent::CycleMode,
         KeyCode::Char('v') => AppEvent::ToggleView,
-        KeyCode::Char('b') => AppEvent::ToggleLogoStyle,
         KeyCode::Char('Q') => AppEvent::ToggleQueue,
         KeyCode::Char('L') => AppEvent::ToggleLogin,
         KeyCode::Char('?') => AppEvent::ToggleHelp,

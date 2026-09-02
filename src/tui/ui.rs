@@ -918,11 +918,7 @@ fn draw_context_menu(f: &mut Frame, area: Rect, app: &App) -> Option<OverlayZone
 
 fn draw_play_body(f: &mut Frame, area: Rect, app: &App, phase: usize, hits: &mut HitZones) {
     // 封面最多占一半宽度；由内嵌 PNG 按当前区域实时渲染，任何尺寸比例都正确。
-    let art = logo::render(
-        area.width / 2,
-        area.height.saturating_sub(2),
-        app.logo_ascii,
-    );
+    let art = logo::render(area.width / 2, area.height.saturating_sub(2));
     let art_w = logo::art_width(&art);
     let cover_w = if art_w > 0 && area.width >= art_w + 44 {
         art_w + 6
@@ -1449,9 +1445,9 @@ fn draw_help(f: &mut Frame, area: Rect) -> Option<OverlayZone> {
             "循环模式（可点/右键选）",
         ),
         ("+ / -", "音量 ±5（可点音量格）", "v", "列表 / 播放页"),
-        ("b", "封面 Unicode/ASCII", "L", "登录状态"),
-        ("单击", "选中歌曲/分P/标签", "滚轮", "滚动列表"),
-        ("双击", "播放歌曲/分P", "Esc / q", "返回歌单 / 退出"),
+        ("L", "登录状态", "单击", "选中歌曲/分P/标签"),
+        ("双击", "播放歌曲/分P", "滚轮", "滚动列表"),
+        ("Esc / q", "返回歌单 / 退出", "", ""),
     ];
     let mut lines: Vec<Line> = vec![Line::raw("")];
     for (k1, d1, k2, d2) in rows {
@@ -1698,7 +1694,6 @@ mod tests {
             name_hovered: false,
             context_menu: None,
             confirm_delete_playlist: None,
-            logo_ascii: false,
             show_queue: false,
             show_login: false,
             login_infos: Vec::new(),

@@ -216,8 +216,6 @@ pub struct App {
     pub context_menu: Option<ContextMenu>,
     /// D 删歌单的二次确认：第一次按记下 (歌单 id, 时刻)，3 秒内再按才真正删除
     pub confirm_delete_playlist: Option<(String, Instant)>,
-    /// b 切换：播放页封面用纯 ASCII 渲染（块字符错位时的回退），默认 Unicode
-    pub logo_ascii: bool,
     /// Q 切换：播放队列浮层（方案 C 把常驻队列列换成了按需浮层）
     pub show_queue: bool,
     /// L 切换：登录状态浮层（打开时后台汇总三平台凭证，不阻塞界面）
@@ -318,7 +316,6 @@ pub async fn run_tui(deps: TuiDeps) -> Result<()> {
         name_hovered: false,
         context_menu: None,
         confirm_delete_playlist: None,
-        logo_ascii: false,
         show_queue: false,
         show_login: false,
         login_infos: Vec::new(),
@@ -619,14 +616,6 @@ async fn run_loop(
             }
             AppEvent::ToggleView => {
                 app.view = app.view.toggled();
-            }
-            AppEvent::ToggleLogoStyle => {
-                app.logo_ascii = !app.logo_ascii;
-                app.status_message = if app.logo_ascii {
-                    "封面：ASCII".into()
-                } else {
-                    "封面：Unicode".into()
-                };
             }
             AppEvent::NextPlaylist => {
                 if app.parts.is_some() {
