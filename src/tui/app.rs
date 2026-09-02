@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use crossterm::event::{DisableMouseCapture, EnableMouseCapture};
 use crossterm::execute;
 use crossterm::terminal::{
@@ -226,6 +226,12 @@ pub struct App {
     pub login_infos: Vec<PlatformLoginInfo>,
     /// 进行中的登录状态拉取任务（B站实时校验走网络，不能卡在事件循环里）
     pub login_task: Option<tokio::task::JoinHandle<Vec<PlatformLoginInfo>>>,
+    /// 进行中的搜索任务（三平台并发跑在后台，不阻塞界面；再按 / 发起新搜索会 abort 旧任务）
+    pub search_task: Option<tokio::task::JoinHandle<Result<Vec<Song>>>>,
+    /// 进行中的切歌加载任务（enrich/resolve/lyrics 并发跑在后台，不阻塞界面）
+    pub load_task: Option<tokio::task::JoinHandle<LoadOutcome>>,
+    /// 切歌世代计数：每次发起新加载 +1；任务完成时代号若已过期（用户又切了别的歌）就丢弃结果
+    pub load_generation: u64,
     /// ? 切换：快捷键浮层
     pub show_help: bool,
     /// p 切换：B站分 P 面板（选中歌曲是 B 站视频时拉取全部分 P）。
@@ -252,6 +258,18 @@ pub struct App {
 
 /// 网络中断导致 time_pos 停滞超过这个时长（且未暂停、未 eof）就判定为卡死，触发重连。
 const STALL_TIMEOUT: Duration = Duration::from_secs(8);
+
+/// mpv 快照（ensure_alive + snapshot，5 次 IPC 往返）至多按这个间隔做一次；
+/// 期间沿用上一次的 app.snap，重绘照旧每轮都做（ratatui 自己 diff，便宜）。
+const SNAPSHOT_INTERVAL: Duration = Duration::from_millis(200);
+
+/// 距上次快照是否已经过了节流间隔（`None` = 从未快照过，立即执行）。
+fn should_snapshot(last: Option<Instant>, now: Instant, interval: Duration) -> bool {
+    match last {
+        None => true,
+        Some(t) => now.saturating_duration_since(t) >= interval,
+    }
+}
 
 pub struct TuiDeps {
     pub api: Arc<ApiClient>,
@@ -305,6 +323,9 @@ pub async fn run_tui(deps: TuiDeps) -> Result<()> {
         show_login: false,
         login_infos: Vec::new(),
         login_task: None,
+        search_task: None,
+        load_task: None,
+        load_generation: 0,
         show_help: false,
         parts: None,
         parts_cursor: 0,
@@ -337,6 +358,8 @@ async fn run_loop(
     deps: &TuiDeps,
 ) -> Result<()> {
     let mut eof_latched = false;
+    // mpv 快照节流：None = 还没快照过，立即执行一次。
+    let mut last_snapshot: Option<Instant> = None;
     loop {
         // 登录状态拉取在后台跑（B站实时校验是网络请求），完成后同步顶栏圆点。
         if let Some(task) = app.login_task.take() {
@@ -361,11 +384,47 @@ async fn run_loop(
             }
         }
 
+        // 搜索在后台跑（三平台并发请求），完成后写回结果，不阻塞事件循环。
+        if let Some(task) = app.search_task.take() {
+            if task.is_finished() {
+                match task.await {
+                    Ok(Ok(songs)) => {
+                        app.status_message = format!("找到 {} 首", songs.len());
+                        app.search_results = songs;
+                        app.search_cursor = 0;
+                        app.focus = FocusPane::Search;
+                        app.view = ViewMode::List;
+                    }
+                    Ok(Err(e)) => {
+                        app.error = Some(e.to_string());
+                        app.status_message = "搜索失败".into();
+                    }
+                    Err(_) => {} // 任务被 abort（发起了新搜索），丢弃即可
+                }
+            } else {
+                app.search_task = Some(task);
+            }
+        }
+
+        // 切歌加载在后台跑（enrich/resolve/lyrics 并发请求），完成后写回播放状态。
+        if let Some(task) = app.load_task.take() {
+            if task.is_finished() {
+                if let Ok(outcome) = task.await {
+                    if outcome.generation == app.load_generation {
+                        apply_load_outcome(app, deps, outcome).await;
+                    } // 世代已过期（用户又切了别的歌）：丢弃
+                }
+            } else {
+                app.load_task = Some(task);
+            }
+        }
+
         // Snapshot under lock, but NEVER call load_current while holding the player mutex
         // (load_current re-locks the same non-reentrant tokio Mutex → deadlock on EOF).
         let mut should_load_next = false;
         let mut stalled = false;
-        {
+        if should_snapshot(last_snapshot, Instant::now(), SNAPSHOT_INTERVAL) {
+            last_snapshot = Some(Instant::now());
             let mut player = deps.player.lock().await;
             if let Err(e) = player.ensure_alive().await {
                 app.error = Some(format!("mpv: {e}"));
@@ -417,20 +476,16 @@ async fn run_loop(
                     app.input_mode = InputMode::Normal;
                     app.input_buffer.clear();
                     if !kw.is_empty() {
-                        match search_all(&deps.api, &kw, deps.prefer).await {
-                            Ok(songs) => {
-                                app.search_results = songs;
-                                app.search_cursor = 0;
-                                app.focus = FocusPane::Search;
-                                app.view = ViewMode::List;
-                                app.status_message =
-                                    format!("找到 {} 首", app.search_results.len());
-                            }
-                            Err(e) => {
-                                app.error = Some(e.to_string());
-                                app.status_message = "搜索失败".into();
-                            }
+                        if let Some(task) = app.search_task.take() {
+                            task.abort();
                         }
+                        app.status_message = format!("搜索「{kw}」中…");
+                        let api = Arc::clone(&deps.api);
+                        let prefer = deps.prefer;
+                        app.search_task =
+                            Some(tokio::spawn(
+                                async move { search_all(&api, &kw, prefer).await },
+                            ));
                     }
                 }
                 AppEvent::Backspace => {
@@ -664,6 +719,9 @@ async fn run_loop(
                 }
             }
             AppEvent::Search => {
+                if let Some(task) = app.search_task.take() {
+                    task.abort();
+                }
                 app.input_mode = InputMode::Search;
                 app.input_buffer.clear();
                 app.status_message = "输入关键词后按 Enter 搜索，Esc 取消".into();
@@ -1459,21 +1517,12 @@ async fn seek_absolute_to(app: &mut App, deps: &TuiDeps, target: f64) {
     app.status_message = format!("跳转到 {}", ui::fmt_time(target));
 }
 
+/// eof 自动切下一首：失败时后台回收阶段会自动跳过坏曲目，最多尝试 queue.len() 首
+/// （见 [`apply_load_outcome`] 里 `retries_left` 的处理）。
 async fn load_after_eof(app: &mut App, deps: &TuiDeps) -> Result<()> {
-    let attempts = app.queue.len().max(1);
-    let mut last_error = None;
-    for attempt in 0..attempts {
-        match load_current(app, deps).await {
-            Ok(()) => return Ok(()),
-            Err(error) => {
-                last_error = Some(error);
-                if attempt + 1 == attempts || !advance_after_load_failure(&mut app.queue) {
-                    break;
-                }
-            }
-        }
-    }
-    Err(last_error.unwrap_or_else(|| anyhow::anyhow!("播放队列没有可加载的歌曲")))
+    let attempts = app.queue.len().max(1) as u32;
+    start_load(app, deps, None, attempts - 1);
+    Ok(())
 }
 
 fn advance_after_load_failure(queue: &mut PlayQueue) -> bool {
@@ -1493,29 +1542,27 @@ fn note_progress_and_check_stall(app: &mut App) -> bool {
 }
 
 /// 网络中断导致 mpv 的流已死时，重新解析播放链接、reload，并跳回卡住前的位置。
+/// 跳回的 seek 挪到了后台任务完成后的 [`apply_load_outcome`] 里（带上 resume_at）。
 async fn recover_stalled_playback(app: &mut App, deps: &TuiDeps) -> Result<()> {
     let resume_at = app.snap.time_pos;
     app.status_message = "播放卡顿，正在重新连接…".into();
-    load_current(app, deps).await?;
-    if resume_at > 0.0 {
-        let player = deps.player.lock().await;
-        player.seek_absolute(resume_at).await?;
-    }
-    app.last_progress_pos = resume_at;
-    app.last_progress_at = Instant::now();
-    app.status_message = format!("已重新连接，跳转到 {resume_at:.0}s");
+    start_load(app, deps, Some(resume_at), 0);
     Ok(())
 }
 
 async fn search_all(api: &ApiClient, keyword: &str, prefer: Platform) -> Result<Vec<Song>> {
-    // 三平台顺序：首选在前，其余固定顺序补齐；Bilibili 未登录时跳过
-    let order = crate::cli::PlatformArg::All.as_online_platforms(prefer);
+    // 三平台顺序：首选在前，其余固定顺序补齐；Bilibili 未登录时跳过。
+    // 请求并发发起（futures_util::join_all），结果仍按 order 顺序拼接。
+    let order: Vec<Platform> = crate::cli::PlatformArg::All
+        .as_online_platforms(prefer)
+        .into_iter()
+        .filter(|p| *p != Platform::Bilibili || api.is_logged_in(Platform::Bilibili))
+        .collect();
+    let results =
+        futures_util::future::join_all(order.iter().map(|p| api.search(*p, keyword, 15))).await;
     let mut all = Vec::new();
-    for p in order {
-        if p == Platform::Bilibili && !api.is_logged_in(Platform::Bilibili) {
-            continue;
-        }
-        match api.search(p, keyword, 15).await {
+    for (p, result) in order.iter().zip(results) {
+        match result {
             Ok(mut s) => all.append(&mut s),
             Err(e) => warn!(%p, error = %e, "search platform failed"),
         }
@@ -1554,12 +1601,75 @@ fn move_selected_song(app: &mut App, deps: &TuiDeps, delta: i32) -> Result<()> {
     Ok(())
 }
 
-async fn load_current(app: &mut App, deps: &TuiDeps) -> Result<()> {
-    let Some(mut song) = app.queue.current().cloned() else {
-        return Ok(());
+/// [`start_load`] 后台任务的返回值：网络结果 + 发起时的上下文。
+/// `generation` 用于回收阶段丢弃过期结果（用户又切了别的歌）；
+/// `resume_at` 是卡顿重连场景要跳回的位置；`retries_left` 是 eof 自动切歌时
+/// 跳过坏曲目还能重试的次数（手动切歌 / 卡顿重连都是 0，失败就直接报错，不跳歌）。
+pub struct LoadOutcome {
+    generation: u64,
+    resume_at: Option<f64>,
+    retries_left: u32,
+    song: Song,
+    track: Result<crate::relay::TrackSource>,
+    lyrics: Result<String>,
+}
+
+/// 发起一次切歌加载：同步段设状态栏 + 重置跑马灯，网络段（enrich/resolve/lyrics
+/// 并发跑，三者都只依赖 song 本身）丢进后台任务，立刻返回，不阻塞事件循环。
+/// 发起前会 abort 上一个还没完成的加载任务。
+fn start_load(app: &mut App, deps: &TuiDeps, resume_at: Option<f64>, retries_left: u32) {
+    let Some(song) = app.queue.current().cloned() else {
+        return;
     };
-    // 缺专辑等元数据时按歌曲所属平台补全，并写回队列供播放条/列表展示
-    song = deps.api.enrich_song_metadata(&song).await;
+    if let Some(task) = app.load_task.take() {
+        task.abort();
+    }
+    app.load_generation += 1;
+    let generation = app.load_generation;
+    app.status_message = format!("加载中 {}", song.name);
+    // 新歌从头开始滚动歌名
+    app.marquee_epoch = Instant::now();
+    let api = Arc::clone(&deps.api);
+    app.load_task = Some(tokio::spawn(async move {
+        let (enriched, track, lyrics) = tokio::join!(
+            api.enrich_song_metadata(&song),
+            api.resolve_track(&song),
+            api.lyrics(song.platform, &song.id),
+        );
+        LoadOutcome {
+            generation,
+            resume_at,
+            retries_left,
+            song: enriched,
+            track,
+            lyrics,
+        }
+    }));
+}
+
+/// 加载失败（拿不到播放链接，或 loadfile/set_pause 失败）时的落点：
+/// 还有重试预算就跳到队列下一首继续加载，否则把错误写进状态栏。
+fn handle_load_failure(
+    app: &mut App,
+    deps: &TuiDeps,
+    resume_at: Option<f64>,
+    retries_left: u32,
+    err: String,
+) {
+    if retries_left > 0 && advance_after_load_failure(&mut app.queue) {
+        start_load(app, deps, resume_at, retries_left - 1);
+    } else if resume_at.is_some() {
+        app.error = Some(format!("卡顿重连失败: {err}"));
+    } else {
+        app.error = Some(err);
+    }
+}
+
+/// 后台加载任务回来后，在拥有 deps 的事件循环上下文里把结果落到播放状态
+///（NEVER call load_current while holding the player mutex 的约束在这里天然满足：
+/// 这段代码本来就不在任何 player 锁里跑）。
+async fn apply_load_outcome(app: &mut App, deps: &TuiDeps, outcome: LoadOutcome) {
+    let song = outcome.song.clone();
     app.queue.update_current(song.clone());
     match deps.store.backfill_album(&song) {
         Ok(true) => match deps.store.list() {
@@ -1570,23 +1680,30 @@ async fn load_current(app: &mut App, deps: &TuiDeps) -> Result<()> {
         Err(e) => warn!(error = %e, "persist enriched album failed"),
     }
 
-    app.status_message = format!("加载中 {}", song.name);
-    // 新歌从头开始滚动歌名
-    app.marquee_epoch = Instant::now();
-    let track = deps
-        .api
-        .resolve_track(&song)
-        .await
-        .with_context(|| format!("获取播放链接失败 {}", song.id))?;
+    let resume_at = outcome.resume_at;
+    let retries_left = outcome.retries_left;
+    let track = match outcome.track {
+        Ok(t) => t,
+        Err(_) => {
+            let msg = format!("获取播放链接失败 {}", song.id);
+            handle_load_failure(app, deps, resume_at, retries_left, msg);
+            return;
+        }
+    };
     deps.relay.set_track(track).await;
-
     {
         let mut player = deps.player.lock().await;
-        player.loadfile(&deps.relay.current_url()).await?;
-        player.set_pause(false).await?;
+        if let Err(e) = player.loadfile(&deps.relay.current_url()).await {
+            handle_load_failure(app, deps, resume_at, retries_left, e.to_string());
+            return;
+        }
+        if let Err(e) = player.set_pause(false).await {
+            handle_load_failure(app, deps, resume_at, retries_left, e.to_string());
+            return;
+        }
     }
 
-    match deps.api.lyrics(song.platform, &song.id).await {
+    match outcome.lyrics {
         Ok(lrc) => {
             app.lyrics = lyrics_state_from_lrc(&lrc);
             app.status_message = format!("正在播放 {}", song.name);
@@ -1596,12 +1713,56 @@ async fn load_current(app: &mut App, deps: &TuiDeps) -> Result<()> {
             app.status_message = format!("正在播放 {}（无歌词: {e}）", song.name);
         }
     }
+
+    if let Some(resume_at) = resume_at {
+        if resume_at > 0.0 {
+            let player = deps.player.lock().await;
+            if let Err(e) = player.seek_absolute(resume_at).await {
+                app.error = Some(format!("卡顿重连失败: {e}"));
+                return;
+            }
+        }
+        app.last_progress_pos = resume_at;
+        app.last_progress_at = Instant::now();
+        app.status_message = format!("已重新连接，跳转到 {resume_at:.0}s");
+    }
+}
+
+/// 兼容原签名的薄包装：发起后台加载，同步部分总是成功。真正的失败（拿不到播放
+/// 链接、mpv loadfile 失败等）在后台任务回来后由 [`apply_load_outcome`] 写进 `app.error`。
+async fn load_current(app: &mut App, deps: &TuiDeps) -> Result<()> {
+    start_load(app, deps, None, 0);
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn should_snapshot_throttles_by_interval() {
+        let interval = Duration::from_millis(200);
+        let t0 = Instant::now();
+        // 从未快照过：立即执行
+        assert!(should_snapshot(None, t0, interval));
+        // 间隔内：跳过
+        assert!(!should_snapshot(
+            Some(t0),
+            t0 + Duration::from_millis(100),
+            interval
+        ));
+        // 恰好/超过间隔：再次执行
+        assert!(should_snapshot(
+            Some(t0),
+            t0 + Duration::from_millis(200),
+            interval
+        ));
+        assert!(should_snapshot(
+            Some(t0),
+            t0 + Duration::from_millis(500),
+            interval
+        ));
+    }
 
     #[test]
     fn row_zone_maps_screen_row_to_data_index() {
