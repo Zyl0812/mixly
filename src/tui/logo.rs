@@ -1,14 +1,20 @@
-//! 播放页封面：内嵌 logo PNG，按终端可用区域实时缩放渲染成半格块字符画。
+//! 播放页封面：内嵌 logo PNG，按终端可用区域实时缩放渲染成盲文点阵字符画。
 //!
-//! 终端格宽高比约 1:2，因此每格对应图像里 1×2 的像素块，上下半格分别用
-//! ▀ ▄ █ 空格表示。任意终端尺寸下图形比例都正确。
+//! 终端格宽高比约 1:2，一个盲文字符正好是 2×4 点阵，因此每格对应图像里
+//! 2（宽）×4（高）个正方形像素块，按点位组合成 U+2800 起的盲文字符。
+//! 相比半格块渲染，分辨率在两个方向上各提升一倍（合计 4 倍）。
+//! `ascii=true` 时回退为等宽字体常见的半格块采样（`#` `"` `_` 空格），
+//! 用于终端字体不含盲文字形的场景。
 
 use std::sync::{Mutex, OnceLock};
 
 static PNG: &[u8] = include_bytes!("logo.png");
 
-/// 半格判定为「有墨」的最低覆盖率。线条显示不全就调低，噪点多就调高。
-const INK_COVERAGE: f64 = 0.30; // ponytail: 经验值旋钮，观感不对时微调
+/// 盲文点判定为「有墨」的最低覆盖率。线条断裂就调低，噪点多就调高。
+const INK_COVERAGE: f64 = 0.20; // ponytail: 经验值旋钮，点比半格块小很多，阈值相应调低
+
+/// ASCII 回退模式（半格采样）判定为「有墨」的最低覆盖率。
+const ASCII_INK_COVERAGE: f64 = 0.30; // ponytail: 经验值旋钮，观感不对时微调
 
 /// `render()` 结果缓存的一格：(参数, 渲染结果)。
 type RenderCache = Option<((u16, u16, bool), Vec<String>)>;
@@ -69,7 +75,7 @@ fn mask() -> Option<&'static Mask> {
 }
 
 /// 在 `max_w` 列 × `max_h` 行内渲染 logo；区域太小返回空。
-/// `ascii` 为 true 时用纯 ASCII 字符（等宽字体块字符错位时的回退）。
+/// `ascii` 为 true 时用纯 ASCII 半格采样（字体不含盲文字形时的回退）。
 pub fn render(max_w: u16, max_h: u16, ascii: bool) -> Vec<String> {
     let Some(m) = mask() else {
         return Vec::new();
@@ -88,6 +94,52 @@ pub fn render(max_w: u16, max_h: u16, ascii: bool) -> Vec<String> {
         }
     }
 
+    let out = if ascii {
+        render_ascii(m, max_w, max_h)
+    } else {
+        render_braille(m, max_w, max_h)
+    };
+    *cache = Some((key, out.clone()));
+    out
+}
+
+/// Unicode 模式：每格对应 2×4 个点阵像素块，编码成一个盲文字符（U+2800 起）。
+fn render_braille(m: &Mask, max_w: u16, max_h: u16) -> Vec<String> {
+    let max_w = max_w.min(MAX_COLS) as f64;
+    let max_h = max_h as f64;
+    // s = 每个点对应的图像像素数（点为正方形）；每格宽 2 点、高 4 点。
+    let s = (m.w as f64 / (2.0 * max_w))
+        .max(m.h as f64 / (4.0 * max_h))
+        .max(1.0);
+    let cols = ((m.w as f64 / (2.0 * s)) as u32).max(1);
+    let rows = ((m.h as f64 / (4.0 * s)).ceil() as u32).max(1);
+
+    // 点位 (col, row) -> 盲文 bit，按 Unicode 盲文编码顺序排布。
+    const DOT_BITS: [[u32; 4]; 2] = [[0x01, 0x02, 0x04, 0x40], [0x08, 0x10, 0x20, 0x80]];
+
+    let mut out = Vec::with_capacity(rows as usize);
+    for row in 0..rows {
+        let mut line = String::with_capacity(cols as usize * 3);
+        for col in 0..cols {
+            let mut bits = 0u32;
+            for (dc, col_bits) in DOT_BITS.iter().enumerate() {
+                for (dr, &bit) in col_bits.iter().enumerate() {
+                    let xa = (col * 2 + dc as u32) as f64 * s;
+                    let ya = (row * 4 + dr as u32) as f64 * s;
+                    if coverage(m, xa, xa + s, ya, ya + s) >= INK_COVERAGE {
+                        bits |= bit;
+                    }
+                }
+            }
+            line.push(char::from_u32(0x2800 + bits).expect("盲文码点固定合法"));
+        }
+        out.push(line);
+    }
+    out
+}
+
+/// ASCII 回退模式：每格对应 1×2 的像素块，上下半格分别用 `#` `"` `_` 空格表示。
+fn render_ascii(m: &Mask, max_w: u16, max_h: u16) -> Vec<String> {
     let max_w = max_w.min(MAX_COLS) as f64;
     let max_h = max_h as f64;
     // s = 每列对应的图像像素数；每行对应 2s（格子 1:2）
@@ -99,26 +151,22 @@ pub fn render(max_w: u16, max_h: u16, ascii: bool) -> Vec<String> {
 
     let mut out = Vec::with_capacity(rows as usize);
     for row in 0..rows {
-        let mut line = String::with_capacity(cols as usize * 3);
+        let mut line = String::with_capacity(cols as usize);
         for col in 0..cols {
             let xa = col as f64 * s;
             let xb = xa + s;
             let ya = row as f64 * 2.0 * s;
-            let top = coverage(m, xa, xb, ya, ya + s) >= INK_COVERAGE;
-            let bot = coverage(m, xa, xb, ya + s, ya + 2.0 * s) >= INK_COVERAGE;
-            line.push(match (top, bot, ascii) {
-                (true, true, false) => '█',
-                (true, false, false) => '▀',
-                (false, true, false) => '▄',
-                (true, true, true) => '#',
-                (true, false, true) => '"',
-                (false, true, true) => '_',
-                (false, false, _) => ' ',
+            let top = coverage(m, xa, xb, ya, ya + s) >= ASCII_INK_COVERAGE;
+            let bot = coverage(m, xa, xb, ya + s, ya + 2.0 * s) >= ASCII_INK_COVERAGE;
+            line.push(match (top, bot) {
+                (true, true) => '#',
+                (true, false) => '"',
+                (false, true) => '_',
+                (false, false) => ' ',
             });
         }
         out.push(line);
     }
-    *cache = Some((key, out.clone()));
     out
 }
 
@@ -154,15 +202,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn render_fits_and_uses_half_blocks() {
+    fn render_fits_and_uses_braille() {
         let art = render(60, 30, false);
         assert!(!art.is_empty());
         for row in &art {
             assert!(row.chars().count() <= 60, "row too wide: {}", row.len());
-            assert!(row.chars().all(|c| matches!(c, ' ' | '▀' | '▄' | '█')));
+            assert!(
+                row.chars().all(|c| ('\u{2800}'..='\u{28FF}').contains(&c)),
+                "非盲文字符: {row}"
+            );
         }
-        // 至少要画出点东西
-        assert!(art.iter().any(|r| r.chars().any(|c| c != ' ')));
+        // 至少要画出点东西（不能全是空白盲文 U+2800）
+        assert!(art.iter().any(|r| r.chars().any(|c| c != '\u{2800}')));
     }
 
     #[test]
@@ -191,10 +242,18 @@ mod tests {
 
     #[test]
     fn aspect_roughly_preserved() {
-        // 原图接近方形 → 列数 ≈ 2 × 行数
+        // 原图接近方形 → 格子 1:2，列数 ≈ 2 × 行数（与半格块时代一致）
         let art = render(60, 30, false);
         let w = art_width(&art) as f64;
         let h = art.len() as f64;
         assert!((w / (2.0 * h) - 1.0).abs() < 0.4, "w={w} h={h}");
+    }
+
+    #[test]
+    #[ignore]
+    fn dump_braille() {
+        for line in render(44, 20, false) {
+            println!("{line}");
+        }
     }
 }
