@@ -3,12 +3,15 @@
 //! 终端格宽高比约 1:2，因此每格对应图像里 1×2 的像素块，上下半格分别用
 //! ▀ ▄ █ 空格表示。任意终端尺寸下图形比例都正确。
 
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 static PNG: &[u8] = include_bytes!("logo.png");
 
 /// 半格判定为「有墨」的最低覆盖率。线条显示不全就调低，噪点多就调高。
 const INK_COVERAGE: f64 = 0.30; // ponytail: 经验值旋钮，观感不对时微调
+
+/// `render()` 结果缓存的一格：(参数, 渲染结果)。
+type RenderCache = Option<((u16, u16, bool), Vec<String>)>;
 
 /// 渲染出的字符画最大列数（再宽也没有更多细节，只会占掉歌词空间）。
 const MAX_COLS: u16 = 44;
@@ -74,6 +77,17 @@ pub fn render(max_w: u16, max_h: u16, ascii: bool) -> Vec<String> {
     if max_w < 16 || max_h < 8 {
         return Vec::new();
     }
+
+    // 参数不变时（每 200ms 重绘 + 每次鼠标事件都会调用）直接复用上次结果。
+    static CACHE: Mutex<RenderCache> = Mutex::new(None);
+    let key = (max_w, max_h, ascii);
+    let mut cache = CACHE.lock().unwrap();
+    if let Some((cached_key, art)) = cache.as_ref() {
+        if *cached_key == key {
+            return art.clone();
+        }
+    }
+
     let max_w = max_w.min(MAX_COLS) as f64;
     let max_h = max_h as f64;
     // s = 每列对应的图像像素数；每行对应 2s（格子 1:2）
@@ -104,6 +118,7 @@ pub fn render(max_w: u16, max_h: u16, ascii: bool) -> Vec<String> {
         }
         out.push(line);
     }
+    *cache = Some((key, out.clone()));
     out
 }
 
@@ -163,6 +178,15 @@ mod tests {
     fn tiny_area_renders_nothing() {
         assert!(render(10, 5, false).is_empty());
         assert!(render(0, 0, true).is_empty());
+    }
+
+    #[test]
+    fn render_caches_by_params() {
+        let a1 = render(60, 30, false);
+        let a2 = render(60, 30, false);
+        assert_eq!(a1, a2, "同参数应命中缓存返回相同结果");
+        let a3 = render(40, 20, false);
+        assert_ne!(a1.len(), a3.len(), "换参数应重算出不同尺寸");
     }
 
     #[test]
