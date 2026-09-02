@@ -1532,8 +1532,14 @@ fn advance_after_load_failure(queue: &mut PlayQueue) -> bool {
 /// 记录 time_pos 前进情况；未暂停/未 eof 但连续 [`STALL_TIMEOUT`] 没有前进则判定卡死。
 fn note_progress_and_check_stall(app: &mut App) -> bool {
     let progressed = (app.snap.time_pos - app.last_progress_pos).abs() > 0.25;
-    // 没有当前曲目 / 暂停中 / 已 eof / 正常前进：都不算停滞，把水位推到当前位置
-    if app.queue.current().is_none() || app.snap.paused || app.snap.eof || progressed {
+    // 没有当前曲目 / 加载进行中（mpv 还没拿到新文件）/ 暂停中 / 已 eof / 正常前进：
+    // 都不算停滞，把水位推到当前位置
+    if app.queue.current().is_none()
+        || app.load_task.is_some()
+        || app.snap.paused
+        || app.snap.eof
+        || progressed
+    {
         app.last_progress_pos = app.snap.time_pos;
         app.last_progress_at = Instant::now();
         return false;
@@ -1684,8 +1690,8 @@ async fn apply_load_outcome(app: &mut App, deps: &TuiDeps, outcome: LoadOutcome)
     let retries_left = outcome.retries_left;
     let track = match outcome.track {
         Ok(t) => t,
-        Err(_) => {
-            let msg = format!("获取播放链接失败 {}", song.id);
+        Err(e) => {
+            let msg = format!("获取播放链接失败 {}: {e:#}", song.id);
             handle_load_failure(app, deps, resume_at, retries_left, msg);
             return;
         }
