@@ -26,7 +26,7 @@ use crate::player::{MpvPlayer, PlaybackSnapshot};
 use crate::playlist::{PlayQueue, PlaylistStore};
 use crate::relay::AudioRelay;
 
-/// 方案 C 里歌单是顶部标签行（Tab / ⇧Tab 切换），不再是一个可聚焦的面板，
+/// 方案 C 里歌单是顶部标签行（Tab / [ ] 切换），不再是一个可聚焦的面板，
 /// 所以列表主体只有「当前歌单的歌」和「搜索结果」两种内容。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FocusPane {
@@ -317,11 +317,11 @@ pub struct App {
     pub context_menu: Option<ContextMenu>,
     /// D 删歌单的二次确认：第一次按记下 (歌单 id, 时刻)，3 秒内再按才真正删除
     pub confirm_delete_playlist: Option<(String, Instant)>,
-    /// Q 切换：播放队列浮层（方案 C 把常驻队列列换成了按需浮层）
+    /// u 切换：播放队列浮层（方案 C 把常驻队列列换成了按需浮层）
     pub show_queue: bool,
-    /// L 切换：登录状态浮层（打开时后台汇总三平台凭证，不阻塞界面）
+    /// i 切换：登录状态浮层（打开时后台汇总三平台凭证，不阻塞界面）
     pub show_login: bool,
-    /// 最近一次按 L 拉到的登录信息；空表示还没拉到过
+    /// 最近一次按 i 拉到的登录信息；空表示还没拉到过
     pub login_infos: Vec<PlatformLoginInfo>,
     /// 进行中的登录状态拉取任务（B站实时校验走网络，不能卡在事件循环里）
     pub login_task: Option<tokio::task::JoinHandle<Vec<PlatformLoginInfo>>>,
@@ -873,7 +873,7 @@ async fn run_loop(
                 if app.parts.is_some() {
                     app.parts_focused = !app.parts_focused;
                     app.status_message = if app.parts_focused {
-                        "焦点：分 P 面板（j/k 选 P，Enter 播放，a 加此 P，A 加全部）".into()
+                        "焦点：分 P 面板（j/k 选 P，Enter 播放，a 加此 P，Ctrl+a 加全部）".into()
                     } else {
                         "焦点：主列表".into()
                     };
@@ -1060,7 +1060,7 @@ async fn run_loop(
     Ok(())
 }
 
-/// Tab / ⇧Tab 切歌单。切走时丢掉搜索结果，回到该歌单的歌曲列表。
+/// Tab / [ ] 切歌单。切走时丢掉搜索结果，回到该歌单的歌曲列表。
 fn shift_playlist(app: &mut App, delta: i32) {
     let n = app.playlists.len();
     if n == 0 {

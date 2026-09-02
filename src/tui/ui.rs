@@ -244,10 +244,10 @@ fn draw_hints(f: &mut Frame, area: Rect, app: &App) {
     f.render_widget(Block::default().style(t::strip()), area);
     let text = match app.view {
         ViewMode::List => {
-            " j / k 移动   Tab 切歌单   Enter 播放   d 删除   c/r 新建/重命名   a 选歌单加入   p 分P面板   Q 队列   s 设置   / 搜索   v 播放页   ? 全部快捷键"
+            " j / k 移动   Tab/[/] 切歌单   Enter 播放   d 删除   c/r 新建/重命名   a 选歌单加入   p 分P面板   u 队列   s 设置   / 搜索   v 播放页   ? 全部快捷键"
         }
         ViewMode::Play => {
-            " 空格 暂停   n / N 切歌   h / l ±5s   + / - 音量   m 模式   v 列表   s 设置   / 搜索   ? 全部快捷键"
+            " 空格 暂停   n / b 切歌   h / l ±5s   + / - 音量   m 模式   v 列表   s 设置   / 搜索   ? 全部快捷键"
         }
     };
     f.render_widget(
@@ -409,7 +409,7 @@ fn draw_playlist_tabs(f: &mut Frame, area: Rect, app: &App, hits: &mut HitZones)
         return;
     }
 
-    let hint = "Tab / ⇧Tab 切歌单  ";
+    let hint = "Tab / [ ] 切歌单  ";
     let budget = (area.width as usize).saturating_sub(str_width(hint) + 1);
 
     let mut spans = vec![Span::raw(" ")];
@@ -519,7 +519,7 @@ fn song_row(i: usize, s: &Song, cols: &Cols, selected: bool, playing: bool) -> L
     ])
 }
 
-/// Q 呼出的播放队列浮层（方案 C 把常驻队列列换成了按需浮层）。
+/// u 呼出的播放队列浮层（方案 C 把常驻队列列换成了按需浮层）。
 fn draw_queue_overlay(f: &mut Frame, area: Rect, app: &App) -> Option<OverlayZone> {
     let w = QUEUE_W.min(area.width.saturating_sub(4));
     // 先按树形规则生成可见行（分 P 组折叠），高度按可见行数算
@@ -542,7 +542,7 @@ fn draw_queue_overlay(f: &mut Frame, area: Rect, app: &App) -> Option<OverlayZon
         f,
         rect,
         Span::styled(" 播放队列 ", t::bold_accent()),
-        " Q 关闭 ",
+        " u 关闭 ",
         t::line(),
     );
 
@@ -756,7 +756,7 @@ fn draw_parts_overlay(f: &mut Frame, area: Rect, app: &App) -> Option<OverlayZon
         t::line()
     };
     let footer = if app.parts_focused {
-        " Enter 播放此 P · a 加此 P · A 加全部 · p/Esc 关 "
+        " Enter 播放此 P · a 加此 P · Ctrl+a 加全部 · p/Esc 关 "
     } else {
         " Tab 进入面板 · p/Esc 关闭 "
     };
@@ -1348,7 +1348,7 @@ fn volume_spans(volume: Option<f64>) -> Vec<Span<'static>> {
     spans
 }
 
-// ── 登录状态浮层（L 打开 / L 或 Esc 关闭）────────────────────────────────
+// ── 登录状态浮层（i 打开 / i 或 Esc 关闭）────────────────────────────────
 
 /// 三平台登录状态汇总：圆点 + 状态 + 账号，详情行放凭证有效期与备注。
 /// 只展示 PlatformLoginInfo 里的字段，token / Cookie 本体永远不经过这里。
@@ -1360,7 +1360,7 @@ fn draw_login_overlay(f: &mut Frame, area: Rect, app: &App) -> Option<OverlayZon
         f,
         rect,
         Span::styled(" 登录状态 ", t::bold_accent()),
-        " L 或 Esc 关闭 ",
+        " i 或 Esc 关闭 ",
         t::line(),
     );
 
@@ -1369,7 +1369,7 @@ fn draw_login_overlay(f: &mut Frame, area: Rect, app: &App) -> Option<OverlayZon
         let msg = if app.login_task.is_some() {
             "正在检查登录状态…"
         } else {
-            "（还没有登录信息，按 L 重新检查）"
+            "（还没有登录信息，按 i 重新检查）"
         };
         lines.push(Line::from(Span::styled(format!("  {msg}"), t::dim())));
     }
@@ -1629,17 +1629,17 @@ fn draw_settings_overlay(f: &mut Frame, area: Rect, app: &App) -> Option<Overlay
     })
 }
 
-// ── 帮助浮层（? 打开 / ? 或 Esc 关闭）────────────────────────────────────
+// ── 帮助浮层（? / F1 打开，? 或 Esc 关闭）──────────────────────────────────
 
 fn draw_help(f: &mut Frame, area: Rect) -> Option<OverlayZone> {
     let rows: [(&str, &str, &str, &str); 13] = [
         ("j / k", "上下移动", "/", "搜索三平台"),
-        ("Tab", "切歌单/搜索源/分P焦点", "a", "选歌单加入"),
-        ("⇧Tab", "上一个歌单/搜索源", "A", "整个视频选歌单加入"),
-        ("d / D", "删歌 / 删歌单(二确认)", "右键", "上下文菜单"),
-        ("Enter", "播放选中", "K / J", "歌单内调序"),
-        ("空格", "暂停 / 继续", "Q", "播放队列浮层"),
-        ("n / N", "下一首 / 上一首", "p", "分 P 面板"),
+        ("Tab / ]", "切歌单/搜索源/分P焦点", "a", "选歌单加入"),
+        ("[", "反向切歌单/搜索源", "Ctrl+a", "整个视频选歌单加入"),
+        ("d / x", "删歌 / 删歌单(二确认)", "右键", "上下文菜单"),
+        ("Enter", "播放选中", "Ctrl+↑↓", "歌单内调序"),
+        ("空格", "暂停/继续（可点击）", "u", "播放队列浮层"),
+        ("n / b", "下一首/上一首", "p", "分 P 面板"),
         (
             "h / l",
             "进度 ±5s（可拖进度条）",
@@ -1647,10 +1647,10 @@ fn draw_help(f: &mut Frame, area: Rect) -> Option<OverlayZone> {
             "循环模式（可点/右键选）",
         ),
         ("+ / -", "音量 ±5（可点音量格）", "v", "列表 / 播放页"),
-        ("L", "登录状态", "s", "设置（优先平台/扫码登录）"),
+        ("i", "登录状态", "s", "设置（优先平台/扫码登录）"),
         ("双击", "播放歌曲/分P", "单击", "选中歌曲/分P/标签"),
         ("滚轮", "滚动列表", "c / r", "新建 / 重命名歌单"),
-        ("Esc / q", "返回歌单 / 退出", "", ""),
+        ("Esc / q", "返回歌单 / 退出", "? / F1", "全部快捷键"),
     ];
 
     // 列宽按显示宽度（中文占 2 格）计：cell() 负责截断 + 补齐，
@@ -1670,7 +1670,7 @@ fn draw_help(f: &mut Frame, area: Rect) -> Option<OverlayZone> {
         f,
         rect,
         Span::styled(" 快捷键 ", t::bold_accent()),
-        " ? 或 Esc 关闭 ",
+        " ? / F1 或 Esc 关闭 ",
         t::line(),
     );
 
@@ -2174,10 +2174,10 @@ mod tests {
     fn login_overlay_shows_loading_hint_before_first_fetch() {
         let mut app = demo_app();
         app.show_login = true;
-        app.login_task = None; // 无任务：提示按 L 重新检查
+        app.login_task = None; // 无任务：提示按 i 重新检查
         let mut term = Terminal::new(TestBackend::new(120, 34)).unwrap();
         term.draw(|f| draw(f, &mut app)).unwrap();
-        assert!(buffer_text(&term).contains("按 L 重新检查"));
+        assert!(buffer_text(&term).contains("按 i 重新检查"));
     }
 
     /// 播放页的封面 + 信息块要作为一个整体水平居中。

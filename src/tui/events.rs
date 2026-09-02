@@ -17,7 +17,7 @@ pub enum AppEvent {
     Search,
     /// a：弹出歌单选择浮层（对搜索命中 / 分 P 面板选中的那一 P）
     Add,
-    /// A：分 P 面板打开时把整个视频的全部 P 弹出歌单选择
+    /// Ctrl+a：分 P 面板打开时把整个视频的全部 P 弹出歌单选择
     AddAll,
     /// p：B站分 P 面板（显示全部分 P，打开即持焦点，可选 P 播放/入歌单）
     ToggleParts,
@@ -27,7 +27,7 @@ pub enum AppEvent {
     MoveSongDown,
     /// d：删除当前歌单里选中的歌（搜索态无效）
     DeleteSong,
-    /// D：删除当前歌单（二次确认）
+    /// x：删除当前歌单（二次确认）
     DeletePlaylist,
     /// c：新建歌单（弹出名称输入框）
     CreatePlaylist,
@@ -71,15 +71,15 @@ pub enum AppEvent {
     CycleMode,
     /// Tab：切到下一个歌单（方案 C 里歌单是顶部标签行）
     NextPlaylist,
-    /// ⇧Tab：切到上一个歌单
+    /// [（⇧Tab 也保留）：切到上一个歌单
     PrevPlaylist,
     /// v：列表模式 ⇄ 播放页
     ToggleView,
-    /// Q：播放队列面板
+    /// u：播放队列面板
     ToggleQueue,
-    /// L：登录状态浮层（检查三平台凭证与有效性）
+    /// i：登录状态浮层（检查三平台凭证与有效性）
     ToggleLogin,
-    /// ?：快捷键浮层
+    /// ? / F1：快捷键浮层
     ToggleHelp,
     /// s：设置浮层（优先平台 / 扫码登录 / 代理状态）
     ToggleSettings,
@@ -127,6 +127,10 @@ fn map_key_search(key: KeyEvent) -> AppEvent {
     if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
         return AppEvent::Quit;
     }
+    // 其余 Ctrl+字母是正常态的组合键（如 Ctrl+a 加整个视频），搜索态不应当字符插入
+    if key.modifiers.contains(KeyModifiers::CONTROL) {
+        return AppEvent::Tick;
+    }
     match key.code {
         KeyCode::Esc => AppEvent::Quit,
         KeyCode::Enter => AppEvent::Enter,
@@ -140,11 +144,12 @@ fn map_key_normal(key: KeyEvent) -> AppEvent {
     if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
         return AppEvent::Quit;
     }
-    // Ctrl+↑/↓ 或大写 K/J：歌单调序
+    // Ctrl+↑/↓：歌单内调序；Ctrl+a：分 P 面板里把整个视频加入歌单
     if key.modifiers.contains(KeyModifiers::CONTROL) {
         match key.code {
             KeyCode::Up => return AppEvent::MoveSongUp,
             KeyCode::Down => return AppEvent::MoveSongDown,
+            KeyCode::Char('a') => return AppEvent::AddAll,
             _ => {}
         }
     }
@@ -153,19 +158,16 @@ fn map_key_normal(key: KeyEvent) -> AppEvent {
         KeyCode::Esc => AppEvent::Escape,
         KeyCode::Char('j') | KeyCode::Down => AppEvent::Down,
         KeyCode::Char('k') | KeyCode::Up => AppEvent::Up,
-        KeyCode::Char('J') => AppEvent::MoveSongDown,
-        KeyCode::Char('K') => AppEvent::MoveSongUp,
         KeyCode::Char('d') => AppEvent::DeleteSong,
-        KeyCode::Char('D') => AppEvent::DeletePlaylist,
+        KeyCode::Char('x') => AppEvent::DeletePlaylist,
         KeyCode::Char('c') => AppEvent::CreatePlaylist,
         KeyCode::Char('r') => AppEvent::RenamePlaylist,
         KeyCode::Enter => AppEvent::Enter,
         KeyCode::Char(' ') => AppEvent::Space,
         KeyCode::Char('n') => AppEvent::Next,
-        KeyCode::Char('N') => AppEvent::Prev,
+        KeyCode::Char('b') => AppEvent::Prev,
         KeyCode::Char('/') => AppEvent::Search,
         KeyCode::Char('a') => AppEvent::Add,
-        KeyCode::Char('A') => AppEvent::AddAll,
         KeyCode::Char('p') => AppEvent::ToggleParts,
         KeyCode::Char('+') | KeyCode::Char('=') => AppEvent::VolumeUp,
         KeyCode::Char('-') => AppEvent::VolumeDown,
@@ -173,12 +175,12 @@ fn map_key_normal(key: KeyEvent) -> AppEvent {
         KeyCode::Left | KeyCode::Char('h') => AppEvent::SeekBack,
         KeyCode::Char('m') => AppEvent::CycleMode,
         KeyCode::Char('v') => AppEvent::ToggleView,
-        KeyCode::Char('Q') => AppEvent::ToggleQueue,
-        KeyCode::Char('L') => AppEvent::ToggleLogin,
-        KeyCode::Char('?') => AppEvent::ToggleHelp,
+        KeyCode::Char('u') => AppEvent::ToggleQueue,
+        KeyCode::Char('i') => AppEvent::ToggleLogin,
+        KeyCode::Char('?') | KeyCode::F(1) => AppEvent::ToggleHelp,
         KeyCode::Char('s') => AppEvent::ToggleSettings,
-        KeyCode::Tab => AppEvent::NextPlaylist,
-        KeyCode::BackTab => AppEvent::PrevPlaylist,
+        KeyCode::Tab | KeyCode::Char(']') => AppEvent::NextPlaylist,
+        KeyCode::BackTab | KeyCode::Char('[') => AppEvent::PrevPlaylist,
         KeyCode::Backspace => AppEvent::Backspace,
         KeyCode::Char(c) => AppEvent::Char(c),
         _ => AppEvent::Tick,
@@ -196,21 +198,43 @@ mod tests {
     #[test]
     fn new_keys_are_mapped() {
         assert_eq!(map_key_normal(key('v')), AppEvent::ToggleView);
-        assert_eq!(map_key_normal(key('Q')), AppEvent::ToggleQueue);
-        assert_eq!(map_key_normal(key('L')), AppEvent::ToggleLogin);
+        assert_eq!(map_key_normal(key('u')), AppEvent::ToggleQueue);
+        assert_eq!(map_key_normal(key('i')), AppEvent::ToggleLogin);
         assert_eq!(map_key_normal(key('?')), AppEvent::ToggleHelp);
+        let f1 = KeyEvent::new(KeyCode::F(1), KeyModifiers::NONE);
+        assert_eq!(map_key_normal(f1), AppEvent::ToggleHelp);
         assert_eq!(map_key_normal(key('q')), AppEvent::Quit);
         assert_eq!(map_key_normal(key('p')), AppEvent::ToggleParts);
-        assert_eq!(map_key_normal(key('N')), AppEvent::Prev);
-        assert_eq!(map_key_normal(key('A')), AppEvent::AddAll);
+        assert_eq!(map_key_normal(key('b')), AppEvent::Prev);
+        let ctrl_a = KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL);
+        assert_eq!(map_key_normal(ctrl_a), AppEvent::AddAll);
         assert_eq!(map_key_normal(key('d')), AppEvent::DeleteSong);
-        assert_eq!(map_key_normal(key('D')), AppEvent::DeletePlaylist);
+        assert_eq!(map_key_normal(key('x')), AppEvent::DeletePlaylist);
         assert_eq!(map_key_normal(key('c')), AppEvent::CreatePlaylist);
         assert_eq!(map_key_normal(key('r')), AppEvent::RenamePlaylist);
         assert_eq!(map_key_normal(key('s')), AppEvent::ToggleSettings);
     }
 
-    /// 方案 C：Tab 从「切焦点」改成「切歌单」，⇧Tab 反向。
+    /// 全程不按 Shift：大写键不再绑定任何功能，调序只走 Ctrl+↑/↓。
+    #[test]
+    fn uppercase_keys_are_unbound() {
+        for c in ['J', 'K', 'D', 'N', 'A', 'Q', 'L'] {
+            assert_eq!(map_key_normal(key(c)), AppEvent::Char(c));
+        }
+        let ctrl_up = KeyEvent::new(KeyCode::Up, KeyModifiers::CONTROL);
+        let ctrl_down = KeyEvent::new(KeyCode::Down, KeyModifiers::CONTROL);
+        assert_eq!(map_key_normal(ctrl_up), AppEvent::MoveSongUp);
+        assert_eq!(map_key_normal(ctrl_down), AppEvent::MoveSongDown);
+    }
+
+    /// 搜索态下 Ctrl+字母是组合键不是文本：Ctrl+a 不能往输入框里插 'a'。
+    #[test]
+    fn search_mode_swallows_ctrl_letters() {
+        let ctrl_a = KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL);
+        assert_eq!(map_key_search(ctrl_a), AppEvent::Tick);
+    }
+
+    /// 方案 C：Tab 从「切焦点」改成「切歌单」，[/] 反向/正向，⇧Tab 保留作别名。
     /// 歌单切换不能用 ← / →（那是 seek）也不能用 n（那是下一首）。
     #[test]
     fn tab_switches_playlists_without_stealing_seek_or_next() {
@@ -218,6 +242,8 @@ mod tests {
         let back_tab = KeyEvent::new(KeyCode::BackTab, KeyModifiers::NONE);
         assert_eq!(map_key_normal(tab), AppEvent::NextPlaylist);
         assert_eq!(map_key_normal(back_tab), AppEvent::PrevPlaylist);
+        assert_eq!(map_key_normal(key(']')), AppEvent::NextPlaylist);
+        assert_eq!(map_key_normal(key('[')), AppEvent::PrevPlaylist);
 
         let right = KeyEvent::new(KeyCode::Right, KeyModifiers::NONE);
         let left = KeyEvent::new(KeyCode::Left, KeyModifiers::NONE);
