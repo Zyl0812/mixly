@@ -252,7 +252,8 @@ export default function (pi: ExtensionAPI) {
 				return;
 			}
 			lastLinesKey = ""; // force repaint
-			await tick();
+			if (enabled) await tick();
+			else ctx.ui.setWidget(WIDGET_KEY, undefined);
 			ctx.ui.notify(
 				`mixly-status: ${enabled ? "on" : "off"}, ${placement === "aboveEditor" ? "above" : "below"} editor (${nowPlayingPath()})`,
 				"info",

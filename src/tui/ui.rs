@@ -17,7 +17,7 @@
 use std::time::Instant;
 
 use ratatui::layout::{Constraint, Layout, Position, Rect};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
     Block, BorderType, Borders, Clear, List, ListItem, ListState, Paragraph, Scrollbar,
@@ -28,7 +28,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::app::{
     menu_actions, App, HitZones, InputMode, MenuAction, OverlayKind, OverlayZone, RowZone,
-    SearchTab, SettingsItem, ViewMode, SETTINGS_ITEMS,
+    SearchTab, ViewMode,
 };
 use super::logo;
 use super::theme as t;
@@ -1464,166 +1464,48 @@ fn fmt_date(unix_secs: i64) -> String {
 
 // ── 设置浮层（s 打开 / s 或 Esc 关闭）────────────────────────────────────
 
-/// 二维码相邻两行模块 → 一行半块字符（每个模块两格宽）。
-/// 调用方需以「黑前景 + 白背景」的样式绘制，极性才对（深模块黑、浅模块白）。
-fn qr_half_block_line(top: &[bool], bottom: Option<&[bool]>) -> String {
-    let mut s = String::with_capacity(top.len() * 4);
-    for (i, &t) in top.iter().enumerate() {
-        let b = bottom.and_then(|row| row.get(i)).copied().unwrap_or(false);
-        let ch = match (t, b) {
-            (true, true) => '█',
-            (true, false) => '▀',
-            (false, true) => '▄',
-            (false, false) => ' ',
-        };
-        s.push(ch);
-        s.push(ch);
-    }
-    s
-}
-
-/// 设置页：优先平台切换 + 三平台登录行（扫码二维码直接画在浮层里）+ 只读代理状态。
+/// 设置页：切换优先平台，并展示只读代理与音质状态。
 fn draw_settings_overlay(f: &mut Frame, area: Rect, app: &App) -> Option<OverlayZone> {
-    let grid = app.qr_login.as_ref().and_then(|q| q.grid.as_ref());
-    let qr_cols = grid
-        .and_then(|g| g.first())
-        .map(|row| row.len() as u16 * 2)
-        .unwrap_or(0);
-    let qr_rows = grid.map(|g| (g.len() as u16).div_ceil(2)).unwrap_or(0);
-    // 文字区行数：空行 + 4 个选项 + 空行 + 只读信息
-    let text_rows: u16 = 7;
-    // 扫码区：空行 + 标题 + 状态行 + 二维码
-    // 扫码区：空行 + 标题/状态行 + 二维码
-    let qr_extra: u16 = match app.qr_login {
-        Some(_) => 2 + qr_rows,
-        None => 0,
-    };
-    let h = (text_rows + qr_extra + 2).min(area.height.saturating_sub(2));
-    let w = 56.max(qr_cols + 6).min(area.width.saturating_sub(4));
-    let rect = centered_rect(area, w, h, 30, 8)?;
+    let w = 72.min(area.width.saturating_sub(4));
+    let h = 9.min(area.height.saturating_sub(2));
+    let rect = centered_rect(area, w, h, 34, 8)?;
     let inner = overlay_block(
         f,
         rect,
         Span::styled(" 设置 ", t::bold_accent()),
-        " j/k 移动 · Enter 切换/执行 · s 或 Esc 关闭 ",
+        " Enter 切换优先平台 · s 或 Esc 关闭 ",
         t::line(),
     );
 
-    let mut lines: Vec<Line> = vec![Line::raw("")];
-    for (i, item) in SETTINGS_ITEMS.iter().enumerate() {
-        let selected = i == app.settings_cursor;
-        let marker = if selected { "▸" } else { " " };
-        let name_style = if selected {
-            t::bold_accent()
-        } else {
-            Style::default().fg(t::TEXT())
-        };
-        let mut spans = vec![
-            Span::raw(format!(" {marker} ")),
-            match item {
-                SettingsItem::Prefer => Span::styled("优先平台", name_style),
-                SettingsItem::Login(p) => Span::styled(format!("{}登录", p.label_zh()), name_style),
-            },
-            Span::raw("   "),
-        ];
-        match item {
-            SettingsItem::Prefer => {
-                spans.push(Span::styled(
-                    app.prefer.label_zh(),
-                    Style::default()
-                        .fg(t::SAGE_DEEP())
-                        .add_modifier(Modifier::BOLD),
-                ));
-                spans.push(Span::styled(
-                    "  （Enter 切换 qq → netease → bilibili）",
-                    t::faint(),
-                ));
-            }
-            SettingsItem::Login(p) => {
-                let logged = match p {
-                    Platform::Netease => app.login_netease,
-                    Platform::Qq => app.login_qq,
-                    Platform::Bilibili => app.login_bilibili,
-                    Platform::Local => true,
-                };
-                let scanning = app.qr_login.as_ref().is_some_and(|q| &q.platform == p);
-                let (dot, state, style) = if scanning {
-                    (
-                        "◌",
-                        "扫码中（Enter 取消）",
-                        Style::default().fg(t::ACCENT_DEEP()),
-                    )
-                } else if logged {
-                    (
-                        "●",
-                        "已登录（Enter 退出登录）",
-                        Style::default().fg(t::SAGE()),
-                    )
-                } else {
-                    ("○", "未登录（Enter 扫码登录）", t::faint())
-                };
-                spans.push(Span::styled(dot, style));
-                spans.push(Span::styled(format!(" {state}"), style));
-                if let Some(account) = app
-                    .login_infos
-                    .iter()
-                    .find(|info| &info.platform == p)
-                    .and_then(|info| info.account.as_ref())
-                {
-                    spans.push(Span::styled(format!("  账号 {account}"), t::dim()));
-                }
-            }
-        }
-        lines.push(Line::from(spans));
-    }
-
-    lines.push(Line::raw(""));
-    lines.push(Line::from(vec![Span::styled(
-        format!(
-            "  代理 {} · 音质 {}（只读；改代理请退出后执行 mixly config）",
-            if app.proxy_active {
-                "已启用"
-            } else {
-                "未启用（直连）"
-            },
-            app.quality.as_str()
-        ),
-        t::faint(),
-    )]));
-
-    // 二维码在 Paragraph 文本之后直接按字符画进缓冲区（黑块白底，扫码器友好）
-    if let Some(qr) = &app.qr_login {
-        let app_name = match qr.platform {
-            Platform::Netease => "网易云音乐",
-            Platform::Qq => "QQ 音乐",
-            Platform::Bilibili => "哔哩哔哩",
-            Platform::Local => "本地",
-        };
-        lines.push(Line::raw(""));
-        lines.push(Line::from(vec![Span::styled(
-            format!("  请使用【{app_name}】App 扫码登录 —— {}", qr.note),
-            t::accent(),
-        )]));
-    }
-    let text_len = lines.len() as u16;
+    let proxy = if app.proxy_active {
+        "已启用"
+    } else {
+        "未启用（直连）"
+    };
+    let lines = vec![
+        Line::raw(""),
+        Line::from(vec![
+            Span::styled(" ▸ 优先平台   ", t::bold_accent()),
+            Span::styled(
+                app.prefer.label_zh(),
+                Style::default()
+                    .fg(t::SAGE_DEEP())
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("  （Enter 切换 qq → netease → bilibili）", t::faint()),
+        ]),
+        Line::raw(""),
+        Line::from(Span::styled(
+            format!("   代理 {proxy} · 音质 {}（只读）", app.quality.as_str()),
+            t::faint(),
+        )),
+        Line::raw(""),
+        Line::from(Span::styled(
+            "   登录/退出请在 TUI 外执行 mixly login/logout --platform <平台>",
+            t::faint(),
+        )),
+    ];
     f.render_widget(Paragraph::new(lines), inner);
-
-    if let Some(grid) = grid {
-        let qr_style = Style::default().fg(Color::Black).bg(Color::White);
-        let buf = f.buffer_mut();
-        let ox = inner.x + inner.width.saturating_sub(qr_cols) / 2;
-        let oy = inner.y + text_len;
-        let mut row = 0usize;
-        while row < grid.len() {
-            let y = oy + (row / 2) as u16;
-            if y >= inner.y + inner.height {
-                break; // 终端太矮：截断绘制（状态行仍提示可操作）
-            }
-            let line = qr_half_block_line(&grid[row], grid.get(row + 1).map(|r| r.as_slice()));
-            buf.set_string(ox, y, line, qr_style);
-            row += 2;
-        }
-    }
 
     Some(OverlayZone {
         kind: OverlayKind::Settings,
@@ -1650,7 +1532,7 @@ fn draw_help(f: &mut Frame, area: Rect) -> Option<OverlayZone> {
             "循环模式（可点/右键选）",
         ),
         ("+ / -", "音量 ±5（可点音量格）", "v", "列表 / 播放页"),
-        ("i", "登录状态", "s", "设置（优先平台/扫码登录）"),
+        ("i", "登录状态", "s", "设置（优先平台）"),
         ("双击", "播放歌曲/分P", "单击", "选中歌曲/分P/标签"),
         ("滚轮", "滚动列表", "c / r", "新建 / 重命名歌单"),
         ("Esc / q", "返回歌单 / 退出", "? / F1", "全部快捷键"),
@@ -1662,7 +1544,7 @@ fn draw_help(f: &mut Frame, area: Rect) -> Option<OverlayZone> {
     const D_W: usize = 24; // 说明列（最长「删歌 / 删歌单(二确认)」23 格）
     const INDENT: &str = "  ";
     const GAP: &str = "  "; // 左右两组之间的间隔
-    const D2_W: usize = 26; // 右说明列（最长「设置（优先平台/扫码登录）」25 格）
+    const D2_W: usize = 26;
 
     let prefix_w = INDENT.len() + K_W + D_W + GAP.len() + K_W;
     let w = ((prefix_w + D2_W + 2) as u16).min(area.width.saturating_sub(4)); // +2 边框
@@ -1932,9 +1814,7 @@ mod tests {
             load_generation: 0,
             show_help: false,
             show_settings: false,
-            settings_cursor: 0,
             prefer: Platform::Qq,
-            qr_login: None,
             parts: None,
             parts_cursor: 0,
             parts_focused: false,
@@ -1965,7 +1845,6 @@ mod tests {
         }
         out
     }
-
 
     /// ratatui 会在越界的 Rect 上 panic，而这里的布局全是手算的减法。
     /// 两种视图 × 各种终端尺寸 × 几个浮层组合都渲染一遍，跑得完就说明没算穿。
@@ -2370,6 +2249,19 @@ mod tests {
     }
 
     #[test]
+    fn empty_search_keeps_search_view_and_focus_consistent() {
+        let mut app = demo_app();
+        app.focus = FocusPane::Search;
+        app.search_results.clear();
+        let mut term = Terminal::new(TestBackend::new(120, 34)).unwrap();
+        term.draw(|f| draw(f, &mut app)).unwrap();
+
+        assert!(app.searching());
+        assert_eq!(app.hits.search_tabs.len(), 2);
+        assert!(app.hits.playlist_tabs.is_empty());
+    }
+
+    #[test]
     fn progress_hit_rect_covers_the_knob_in_both_views() {
         for view in [ViewMode::List, ViewMode::Play] {
             let mut app = demo_app();
@@ -2487,34 +2379,17 @@ mod tests {
     }
 
     #[test]
-    fn qr_half_block_line_pairs_rows() {
-        // 上下都深 → █；上深下浅 → ▀；上浅下深 → ▄；都浅 → 空格。每模块两格宽。
-        assert_eq!(qr_half_block_line(&[true], Some(&[true])), "██");
-        assert_eq!(qr_half_block_line(&[true], Some(&[false])), "▀▀");
-        assert_eq!(qr_half_block_line(&[false], Some(&[true])), "▄▄");
-        assert_eq!(qr_half_block_line(&[false], Some(&[false])), "  ");
-        // 奇数行尾（无下行）按浅处理
-        assert_eq!(qr_half_block_line(&[true, false], None), "▀▀  ");
-    }
-
-    #[test]
     fn settings_overlay_lists_items_and_proxy() {
         let mut app = demo_app();
         app.show_settings = true;
-        app.login_netease = true;
-        app.login_qq = false;
         app.proxy_active = true;
         let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
         term.draw(|f| draw(f, &mut app)).unwrap();
         let text = buffer_text(&term);
         assert!(text.contains("设置"), "{text}");
         assert!(text.contains("优先平台"), "{text}");
-        assert!(text.contains("网易云登录"), "{text}");
-        assert!(text.contains("QQ登录"), "{text}");
-        assert!(text.contains("B站登录"), "{text}");
-        assert!(text.contains("已登录（Enter 退出登录）"), "{text}");
-        assert!(text.contains("未登录（Enter 扫码登录）"), "{text}");
         assert!(text.contains("代理 已启用"), "{text}");
+        assert!(text.contains("mixly login/logout --platform"), "{text}");
         assert!(
             app.hits
                 .overlays

@@ -2,7 +2,6 @@
 
 use anyhow::{anyhow, bail, Context, Result};
 use qrcode::render::unicode::Dense1x2;
-use qrcode::types::Color;
 use qrcode::QrCode;
 
 /// QR 规范要求的静默区宽度（模块数）。QQ 返回的 PNG 无静默区，扫码器需要它。
@@ -66,48 +65,6 @@ fn print_grid_as_blocks(grid: &[Vec<bool>]) {
         }
         println!("{line}");
     }
-}
-
-/// 把二维码内容渲染为模块网格（true = 深色模块），四周含静默区。
-///
-/// 供 TUI 等内嵌渲染使用（调用方自行决定字符/颜色）；终端打印仍走
-/// [`print_qr_payload`]。输入约定与打印版一致：
-/// - `data:image/png;base64,...`（netease-qq-music-api 对网易云/QQ 的返回）
-/// - 原始 URL / 文本（重新编码为二维码；B站扫码链接走这里）
-pub fn qr_payload_grid(payload: &str) -> Result<Vec<Vec<bool>>> {
-    let payload = payload.trim();
-    if payload.is_empty() {
-        bail!("二维码内容为空");
-    }
-
-    if let Some(rest) = payload.strip_prefix("data:image/png;base64,") {
-        let bytes = decode_base64(rest).context("解码二维码 PNG")?;
-        return png_grid(&bytes);
-    }
-    if let Some(rest) = payload.strip_prefix("data:image/") {
-        if let Some((_, b64)) = rest.split_once(";base64,") {
-            let bytes = decode_base64(b64).context("解码二维码图片")?;
-            return png_grid(&bytes);
-        }
-    }
-
-    text_grid(payload)
-}
-
-/// 文本内容 → 模块网格（含静默区）。
-fn text_grid(content: &str) -> Result<Vec<Vec<bool>>> {
-    let code = QrCode::new(content.as_bytes()).map_err(|e| anyhow!("生成二维码失败: {e}"))?;
-    let w = code.width();
-    let colors = code.into_colors();
-    let size = w + 2 * QUIET_ZONE as usize;
-    let mut grid = vec![vec![false; size]; size];
-    for y in 0..w {
-        for x in 0..w {
-            grid[y + QUIET_ZONE as usize][x + QUIET_ZONE as usize] =
-                colors[y * w + x] == Color::Dark;
-        }
-    }
-    Ok(grid)
 }
 
 /// 单色 PNG → 模块网格（含静默区；无静默区的图会在四周补上）。
@@ -321,27 +278,7 @@ mod tests {
     }
 
     #[test]
-    fn grid_from_text_payload_includes_quiet_zone() {
-        let grid = qr_payload_grid("https://music.163.com/login?codekey=abc123").unwrap();
-        let code = QrCode::new(b"https://music.163.com/login?codekey=abc123").unwrap();
-        let size = code.width() + 2 * QUIET_ZONE as usize;
-        assert_eq!(grid.len(), size);
-        assert!(grid.iter().all(|row| row.len() == size));
-        // 静默区全白，内容区与 qrcode 渲染一致
-        assert!(grid[..4].iter().all(|row| row.iter().all(|c| !*c)));
-        let colors = code.to_colors();
-        for y in 0..code.width() {
-            for x in 0..code.width() {
-                assert_eq!(
-                    grid[y + 4][x + 4],
-                    colors[y * code.width() + x] == Color::Dark
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn grid_from_png_data_uri_recovers_modules() {
+    fn png_grid_recovers_modules() {
         // 无静默区的 QQ 风格 PNG：网格应补回静默区且模块逐一对应
         let code = QrCode::with_error_correction_level(
             b"https://c6.y.qq.com/base/fcgi-bin/u?__=123456789012",
@@ -363,10 +300,7 @@ mod tests {
         image::DynamicImage::ImageLuma8(img)
             .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
             .unwrap();
-        let b64 = encode_base64_for_test(&png);
-        let payload = format!("data:image/png;base64,{b64}");
-
-        let grid = qr_payload_grid(&payload).unwrap();
+        let grid = png_grid(&png).unwrap();
         let q = QUIET_ZONE as usize;
         assert_eq!(grid.len(), modules as usize + 2 * q);
         for row in 0..modules as usize {
@@ -380,27 +314,5 @@ mod tests {
         }
         // 补上的静默区必须全白（扫码器依赖它定位）
         assert!(grid[..q].iter().all(|r| r.iter().all(|c| !*c)));
-    }
-
-    /// 测试用 base64 编码（与 decode_base64 配对验证 PNG 链路）。
-    fn encode_base64_for_test(bytes: &[u8]) -> String {
-        const TBL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-        let mut out = String::new();
-        for chunk in bytes.chunks(3) {
-            let b = [
-                chunk[0],
-                *chunk.get(1).unwrap_or(&0),
-                *chunk.get(2).unwrap_or(&0),
-            ];
-            out.push(TBL[(b[0] >> 2) as usize] as char);
-            out.push(TBL[(((b[0] & 0b11) << 4) | (b[1] >> 4)) as usize] as char);
-            if chunk.len() > 1 {
-                out.push(TBL[(((b[1] & 0b1111) << 2) | (b[2] >> 6)) as usize] as char);
-            }
-            if chunk.len() > 2 {
-                out.push(TBL[(b[2] & 0b111111) as usize] as char);
-            }
-        }
-        out
     }
 }

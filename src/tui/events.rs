@@ -81,7 +81,7 @@ pub enum AppEvent {
     ToggleLogin,
     /// ? / F1：快捷键浮层
     ToggleHelp,
-    /// s：设置浮层（优先平台 / 扫码登录 / 代理状态）
+    /// s：设置浮层（优先平台 / 代理状态）
     ToggleSettings,
     Char(char),
     Backspace,

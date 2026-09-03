@@ -2,12 +2,11 @@
 
 use std::path::Path;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
 use netease_qq_music_api::models::{LoginStatus, LoginToken, Platform as ApiPlatform, SongQuality};
 use netease_qq_music_api::MusicClient;
-use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::Mutex;
 use tokio::time::sleep;
 use tracing::{info, warn};
@@ -16,25 +15,7 @@ use crate::config::AppPaths;
 use crate::models::{LoginState, Platform, PlatformLoginInfo, Quality, Song};
 use crate::relay::{RefreshHook, TrackSource};
 
-use super::bilibili::{self, BilibiliClient, QrPollState, ResolvedVideo, SessionStatus};
-
-/// 扫码登录的进度更新（TUI 设置页用）。与 [`ApiClient::login_qr`] 的 stdout
-/// 打印版并行存在：这里不打终端，事件经 channel 汇报给调用方渲染。
-#[derive(Debug, Clone)]
-pub enum QrLoginUpdate {
-    /// 二维码内容已就绪（`data:image/png;base64,...` 或 URL 文本），调用方自行渲染
-    Qr(String),
-    /// 用户已扫码，等待手机端确认
-    Scanned,
-    /// 二维码已过期（随后会返回 Err 结束任务）
-    Expired,
-}
-
-/// 扫码登录最长等待时长：超时放弃并返回 Err（防止后台任务无限挂着）。
-const QR_LOGIN_TIMEOUT: Duration = Duration::from_secs(180);
-
-/// 扫码轮询间隔（与 CLI 版 login_qr 一致）。
-const QR_POLL_INTERVAL: Duration = Duration::from_secs(2);
+use super::bilibili::{self, BilibiliClient, ResolvedVideo, SessionStatus};
 
 pub struct ApiClient {
     inner: MusicClient,
@@ -700,104 +681,6 @@ impl ApiClient {
                 Err(e) => {
                     warn!(error = %e, "登录轮询出错，重试中");
                     sleep(Duration::from_secs(2)).await;
-                }
-            }
-        }
-    }
-
-    /// 汇报式扫码登录（TUI 设置页用）：与 [`Self::login_qr`] 同一条登录链路，
-    /// 但二维码与进度经 channel 汇报而不是打印到 stdout。成功保存凭证后返回 Ok；
-    /// 二维码过期 / [`QR_LOGIN_TIMEOUT`] 超时 / 网络持续失败返回 Err。
-    /// 取消方式：abort 承载此调用的 tokio task。
-    pub async fn login_qr_report(
-        &self,
-        platform: Platform,
-        tx: UnboundedSender<QrLoginUpdate>,
-    ) -> Result<()> {
-        match platform {
-            Platform::Bilibili => self.bilibili_login_qr_report(&tx).await,
-            Platform::Netease | Platform::Qq => self.music_login_qr_report(platform, &tx).await,
-            Platform::Local => bail!("本地平台无需登录"),
-        }
-    }
-
-    /// 网易云 / QQ 的汇报式扫码登录（上游 crate 的会话对象借用 self.inner，
-    /// 因此创建与轮询必须待在同一个 async 作用域里）。
-    async fn music_login_qr_report(
-        &self,
-        platform: Platform,
-        tx: &UnboundedSender<QrLoginUpdate>,
-    ) -> Result<()> {
-        let api_plat = Self::to_api_platform(platform)?;
-        let session = self
-            .inner
-            .login()
-            .platform(api_plat)
-            .session()
-            .send()
-            .await
-            .map_err(|e| anyhow!("创建登录会话失败: {e}"))?;
-        let _ = tx.send(QrLoginUpdate::Qr(session.qr_code().to_string()));
-
-        let deadline = Instant::now() + QR_LOGIN_TIMEOUT;
-        let mut scanned_sent = false;
-        loop {
-            if Instant::now() >= deadline {
-                bail!("扫码超时，未在 {} 秒内完成登录", QR_LOGIN_TIMEOUT.as_secs());
-            }
-            match session.status().await {
-                Ok(LoginStatus::Success(token)) => {
-                    self.save_token(platform, &token)?;
-                    return Ok(());
-                }
-                Ok(LoginStatus::QrCodeExpired) => {
-                    let _ = tx.send(QrLoginUpdate::Expired);
-                    bail!("二维码已过期，请重新发起扫码");
-                }
-                Ok(LoginStatus::WaitingScan) => sleep(QR_POLL_INTERVAL).await,
-                Ok(LoginStatus::WaitingConfirm) => {
-                    if !scanned_sent {
-                        let _ = tx.send(QrLoginUpdate::Scanned);
-                        scanned_sent = true;
-                    }
-                    sleep(QR_POLL_INTERVAL).await;
-                }
-                Err(e) => {
-                    warn!(error = %e, "登录轮询出错，重试中");
-                    sleep(QR_POLL_INTERVAL).await;
-                }
-            }
-        }
-    }
-
-    /// B站的汇报式扫码登录（生成/轮询拆开在 [`BilibiliClient`] 上）。
-    async fn bilibili_login_qr_report(&self, tx: &UnboundedSender<QrLoginUpdate>) -> Result<()> {
-        let session = self.bilibili.login_qr_session().await?;
-        let _ = tx.send(QrLoginUpdate::Qr(session.url.clone()));
-
-        let deadline = Instant::now() + QR_LOGIN_TIMEOUT;
-        let mut scanned_sent = false;
-        loop {
-            if Instant::now() >= deadline {
-                bail!("扫码超时，未在 {} 秒内完成登录", QR_LOGIN_TIMEOUT.as_secs());
-            }
-            match self.bilibili.poll_qr_login(&session).await {
-                Ok(QrPollState::Done) => return Ok(()),
-                Ok(QrPollState::Expired) => {
-                    let _ = tx.send(QrLoginUpdate::Expired);
-                    bail!("二维码已过期，请重新发起扫码");
-                }
-                Ok(QrPollState::Scanned) => {
-                    if !scanned_sent {
-                        let _ = tx.send(QrLoginUpdate::Scanned);
-                        scanned_sent = true;
-                    }
-                    sleep(QR_POLL_INTERVAL).await;
-                }
-                Ok(QrPollState::Waiting) => sleep(QR_POLL_INTERVAL).await,
-                Err(e) => {
-                    warn!(error = %format!("{e:#}"), "B站登录轮询出错，重试中");
-                    sleep(QR_POLL_INTERVAL).await;
                 }
             }
         }

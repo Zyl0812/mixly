@@ -10,13 +10,12 @@ use crossterm::terminal::{
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Position, Rect};
 use ratatui::Terminal;
-use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::Mutex;
 use tracing::warn;
 
 use super::events::{poll_event, AppEvent};
 use super::ui;
-use crate::api::{bilibili_part_song, has_explicit_page, ApiClient, QrLoginUpdate, VideoParts};
+use crate::api::{bilibili_part_song, has_explicit_page, ApiClient, VideoParts};
 use crate::config::{load_config, save_config, AppPaths, ProxyDecision};
 use crate::lyrics::lyrics_state_from_lrc;
 use crate::models::{
@@ -70,7 +69,7 @@ impl SearchResults {
         self.bilibili.clear();
     }
 
-    /// 任一源有结果即视为搜索态（当前源为空时仍显示标签行，方便切换）
+    /// 任一源是否有结果（当前源为空时仍可切换到另一个源）
     pub fn has_any(&self) -> bool {
         !self.music.is_empty() || !self.bilibili.is_empty()
     }
@@ -142,39 +141,10 @@ pub enum OverlayKind {
     AddPicker,
     Help,
     Login,
-    /// s：设置浮层（优先平台 / 扫码登录 / 代理状态）
+    /// s：设置浮层（优先平台 / 代理状态）
     Settings,
     /// 右键上下文菜单（歌曲行/歌单标签）
     ContextMenu,
-}
-
-/// 设置浮层里的可交互项（顺序 = 显示顺序）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SettingsItem {
-    /// 搜索优先平台：Enter 在 qq → netease → bilibili 间循环并写入配置文件
-    Prefer,
-    /// 平台登录行：未登录 Enter 扫码登录，已登录 Enter 退出，扫码中 Enter 取消
-    Login(Platform),
-}
-
-/// 设置浮层的全部选项（网易云 / QQ / B站 + 优先平台）。
-pub const SETTINGS_ITEMS: [SettingsItem; 4] = [
-    SettingsItem::Prefer,
-    SettingsItem::Login(Platform::Netease),
-    SettingsItem::Login(Platform::Qq),
-    SettingsItem::Login(Platform::Bilibili),
-];
-
-/// 进行中的扫码登录：任务在后台 tokio task 里跑（创建会话 + 轮询 + 保存凭证），
-/// 进度经 channel 汇报回来；Esc / 关闭设置页时 abort task 即取消。
-pub struct QrLoginState {
-    pub platform: Platform,
-    pub rx: UnboundedReceiver<QrLoginUpdate>,
-    pub task: tokio::task::JoinHandle<Result<()>>,
-    /// 二维码模块网格（qr_term::qr_payload_grid 渲染，true = 深色模块）
-    pub grid: Option<Vec<Vec<bool>>>,
-    /// 状态行文案：等待二维码 / 等待扫码 / 已扫码待确认 / 已过期
-    pub note: String,
 }
 
 /// 右键菜单作用的目标。菜单弹出时光标/歌单就已经选到落点那一行了
@@ -315,7 +285,7 @@ pub struct App {
     pub name_hovered: bool,
     /// 右键菜单：Some = 打开中（持焦点，j/k 选择，Enter 执行，Esc/点外部关闭）
     pub context_menu: Option<ContextMenu>,
-    /// D 删歌单的二次确认：第一次按记下 (歌单 id, 时刻)，3 秒内再按才真正删除
+    /// x 删歌单的二次确认：第一次按记下 (歌单 id, 时刻)，3 秒内再按才真正删除
     pub confirm_delete_playlist: Option<(String, Instant)>,
     /// u 切换：播放队列浮层（方案 C 把常驻队列列换成了按需浮层）
     pub show_queue: bool,
@@ -332,14 +302,10 @@ pub struct App {
     /// 切歌世代计数：每次发起新加载 +1；任务完成时代号若已过期（用户又切了别的歌）就丢弃结果
     pub load_generation: u64,
     /// ? 切换：快捷键浮层
-    /// s 切换：设置浮层（优先平台 / 扫码登录 / 代理状态）
+    /// s 切换：设置浮层（优先平台 / 代理状态）
     pub show_settings: bool,
-    /// 设置浮层选项光标（作用于 SETTINGS_ITEMS）
-    pub settings_cursor: usize,
     /// 运行中的搜索优先平台（设置页可改，并写回配置文件）
     pub prefer: Platform,
-    /// 进行中的扫码登录（设置页内展示二维码；None = 未在扫码）
-    pub qr_login: Option<QrLoginState>,
     pub show_help: bool,
     /// p 切换：B站分 P 面板（选中歌曲是 B 站视频时拉取全部分 P）。
     /// `Some` 即面板打开中——面板内容就是开关本身，不再另设 bool
@@ -348,7 +314,7 @@ pub struct App {
     /// 分 P 面板是否持有焦点。面板打开时默认持焦点（弹出来就是为了马上操作），
     /// Tab 才切回主列表
     pub parts_focused: bool,
-    /// a 切换：「选择歌单」浮层的光标。搜索命中 / 分 P 面板按 a（或 A）时弹出，
+    /// a 切换：「选择歌单」浮层的光标。搜索命中 / 分 P 面板按 a 时弹出，
     /// 打开即持焦点：j/k 选歌单，Enter 确认，Esc 取消
     pub add_picker_cursor: usize,
     /// 待加入歌单的歌曲（确认前暂存）。非空即浮层打开中
@@ -369,9 +335,9 @@ impl App {
         self.search_results.active(self.search_tab)
     }
 
-    /// 是否处于「有结果的搜索态」：焦点在搜索且任一源有结果
+    /// 是否处于搜索态。零结果也保留搜索态，确保界面与键盘焦点一致。
     pub fn searching(&self) -> bool {
-        self.focus == FocusPane::Search && self.search_results.has_any()
+        self.focus == FocusPane::Search
     }
 }
 /// 网络中断导致 time_pos 停滞超过这个时长（且未暂停、未 eof）就判定为卡死，触发重连。
@@ -446,9 +412,7 @@ pub async fn run_tui(deps: TuiDeps) -> Result<()> {
         load_generation: 0,
         show_help: false,
         show_settings: false,
-        settings_cursor: 0,
         prefer: deps.prefer,
-        qr_login: None,
         parts: None,
         parts_cursor: 0,
         parts_focused: false,
@@ -503,42 +467,6 @@ async fn run_loop(
                 }
             } else {
                 app.login_task = Some(task);
-            }
-        }
-
-        // 扫码登录在后台 task 里跑（创建会话 + 轮询 + 保存凭证），进度经 channel
-        // 汇报；成功后刷新登录状态。取消（Esc/关设置页）在 close_settings 里 abort。
-        if let Some(mut qr) = app.qr_login.take() {
-            while let Ok(upd) = qr.rx.try_recv() {
-                match upd {
-                    QrLoginUpdate::Qr(payload) => match crate::qr_term::qr_payload_grid(&payload) {
-                        Ok(grid) => {
-                            qr.grid = Some(grid);
-                            qr.note = "等待扫码…".into();
-                        }
-                        Err(e) => qr.note = format!("二维码渲染失败: {e:#}"),
-                    },
-                    QrLoginUpdate::Scanned => qr.note = "已扫码，请在手机上确认…".into(),
-                    QrLoginUpdate::Expired => qr.note = "二维码已过期".into(),
-                }
-            }
-            if qr.task.is_finished() {
-                let platform = qr.platform;
-                match qr.task.await {
-                    Ok(Ok(())) => {
-                        set_platform_logged_in(app, platform, true);
-                        app.status_message = format!("{} 登录成功", platform.label_zh());
-                        // 顺带刷新完整登录信息（账号名 / 有效期）
-                        refresh_login_statuses(app, deps);
-                    }
-                    Ok(Err(e)) => {
-                        app.status_message =
-                            format!("{} 登录失败: {e:#}", platform.label_zh());
-                    }
-                    Err(_) => {} // 任务被 abort（用户取消），丢弃即可
-                }
-            } else {
-                app.qr_login = Some(qr);
             }
         }
 
@@ -785,29 +713,13 @@ async fn run_loop(
             continue;
         }
 
-        // 设置浮层打开即持焦点：j/k 选选项，Enter 执行/切换；扫码中 Esc 先取消扫码，
-        // 否则 Esc / s 关闭浮层（关闭会一并取消进行中的扫码）。
+        // 设置浮层打开即持焦点：Enter 切换优先平台，Esc / s 关闭。
         if app.show_settings {
             match ev {
                 AppEvent::Quit => break,
-                AppEvent::Escape => {
-                    if app.qr_login.is_some() {
-                        cancel_qr_login(app);
-                        app.status_message = "已取消扫码登录".into();
-                    } else {
-                        app.show_settings = false;
-                    }
-                }
-                AppEvent::ToggleSettings => close_settings(app),
-                AppEvent::Up => {
-                    app.settings_cursor = app.settings_cursor.saturating_sub(1);
-                }
-                AppEvent::Down => {
-                    if app.settings_cursor + 1 < SETTINGS_ITEMS.len() {
-                        app.settings_cursor += 1;
-                    }
-                }
-                AppEvent::Enter => run_settings_item(app, deps),
+                AppEvent::Escape => app.show_settings = false,
+                AppEvent::ToggleSettings => app.show_settings = false,
+                AppEvent::Enter => cycle_prefer(app),
                 _ => {}
             }
             if let Some(err) = app.error.take() {
@@ -833,7 +745,7 @@ async fn run_loop(
                 if app.parts.is_some() {
                     close_parts(app);
                     app.status_message = "已关闭分 P 面板".into();
-                } else if !app.search_results.has_any() {
+                } else if app.focus != FocusPane::Search {
                     break;
                 } else {
                     app.search_results.clear();
@@ -863,8 +775,6 @@ async fn run_loop(
             }
             AppEvent::ToggleSettings => {
                 app.show_settings = true;
-                // 打开时后台刷新一次登录状态（B站实时校验走网络，不能卡事件循环）
-                refresh_login_statuses(app, deps);
             }
             AppEvent::ToggleView => {
                 app.view = app.view.toggled();
@@ -1083,55 +993,6 @@ fn close_parts(app: &mut App) {
     app.parts_focused = false;
 }
 
-/// 后台刷新一次三平台登录状态（顶栏圆点 + 设置页行共用 login_infos）。
-/// 已有任务在跑就不重复起；结果在事件循环顶部回收。
-fn refresh_login_statuses(app: &mut App, deps: &TuiDeps) {
-    if app.login_task.is_none() {
-        let api = Arc::clone(&deps.api);
-        app.login_task = Some(tokio::spawn(async move { api.login_statuses().await }));
-    }
-}
-
-/// 顶栏/设置页共用的登录布尔：按平台读写。
-fn platform_logged_in(app: &App, platform: Platform) -> bool {
-    match platform {
-        Platform::Netease => app.login_netease,
-        Platform::Qq => app.login_qq,
-        Platform::Bilibili => app.login_bilibili,
-        Platform::Local => true,
-    }
-}
-
-fn set_platform_logged_in(app: &mut App, platform: Platform, ok: bool) {
-    match platform {
-        Platform::Netease => app.login_netease = ok,
-        Platform::Qq => app.login_qq = ok,
-        Platform::Bilibili => app.login_bilibili = ok,
-        Platform::Local => {}
-    }
-}
-
-/// 取消进行中的扫码登录：abort 后台任务（任务返回的 JoinError 在回收处被忽略）。
-fn cancel_qr_login(app: &mut App) {
-    if let Some(qr) = app.qr_login.take() {
-        qr.task.abort();
-    }
-}
-
-/// 关闭设置浮层；进行中的扫码一并取消（浮层没了二维码也没地方展示）。
-fn close_settings(app: &mut App) {
-    cancel_qr_login(app);
-    app.show_settings = false;
-}
-
-/// 设置页 Enter：按当前选项分发。
-fn run_settings_item(app: &mut App, deps: &TuiDeps) {
-    match SETTINGS_ITEMS[app.settings_cursor] {
-        SettingsItem::Prefer => cycle_prefer(app),
-        SettingsItem::Login(platform) => settings_login_action(app, deps, platform),
-    }
-}
-
 /// 优先平台：qq → netease → bilibili 循环，立即写入配置文件并更新运行中的 prefer
 /// （影响后续搜索排序）。写文件失败就不改运行值，两者保持一致。
 fn cycle_prefer(app: &mut App) {
@@ -1161,45 +1022,6 @@ fn persist_prefer(p: Platform) -> Result<()> {
         Platform::Local => anyhow::bail!("优先平台只能是 qq、netease 或 bilibili"),
     };
     save_config(&paths.config_file, &cfg)
-}
-
-/// 登录行 Enter：扫码中 → 取消；已登录 → 退出；未登录 → 发起扫码登录。
-fn settings_login_action(app: &mut App, deps: &TuiDeps, platform: Platform) {
-    if let Some(qr) = &app.qr_login {
-        let current = qr.platform;
-        if current == platform {
-            cancel_qr_login(app);
-            app.status_message = "已取消扫码登录".into();
-        } else {
-            app.status_message =
-                format!("{} 的扫码登录进行中，先完成或按 Esc 取消", current.label_zh());
-        }
-        return;
-    }
-    if platform_logged_in(app, platform) {
-        match deps.api.logout(platform) {
-            Ok(()) => {
-                set_platform_logged_in(app, platform, false);
-                app.status_message = format!("已退出 {}", platform.label_zh());
-                refresh_login_statuses(app, deps);
-            }
-            Err(e) => app.error = Some(format!("退出登录失败: {e:#}")),
-        }
-        return;
-    }
-    // 未登录：发起扫码登录。整个会话（创建 + 轮询 + 保存）跑在后台 task 里，
-    // 二维码经 channel 回来后由事件循环渲染进设置页。
-    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-    let api = Arc::clone(&deps.api);
-    let task = tokio::spawn(async move { api.login_qr_report(platform, tx).await });
-    app.qr_login = Some(QrLoginState {
-        platform,
-        rx,
-        task,
-        grid: None,
-        note: "正在获取二维码…".into(),
-    });
-    app.status_message = format!("正在获取 {} 登录二维码…", platform.label_zh());
 }
 
 /// p：开/关 B站分 P 面板。打开时按选中歌曲（搜索结果或歌单条目）拉取全部分 P。
@@ -1399,10 +1221,10 @@ fn delete_selected_song(app: &mut App, deps: &TuiDeps) {
     }
 }
 
-/// 二次确认的有效窗口：第一次按 D 后 3 秒内再按才生效。
+/// 二次确认的有效窗口：第一次按 x 后 3 秒内再按才生效。
 const CONFIRM_DELETE_MS: u128 = 3000;
 
-/// D：删除当前歌单。第一次按只是 arm（状态栏提示），3 秒内再按一次才真正删除。
+/// x：删除当前歌单。第一次按只是 arm（状态栏提示），3 秒内再按一次才真正删除。
 /// 右键菜单的「删除歌单」也走这里，所以菜单选一次同样只是 arm。
 fn delete_current_playlist(app: &mut App, deps: &TuiDeps) {
     let Some(pl) = app.playlists.get(app.playlist_cursor) else {
@@ -1417,7 +1239,7 @@ fn delete_current_playlist(app: &mut App, deps: &TuiDeps) {
     if !armed {
         app.confirm_delete_playlist = Some((pl.id.clone(), Instant::now()));
         app.status_message = format!(
-            "再按一次 D 确认删除歌单「{}」（{} 首）",
+            "再按一次 x 确认删除歌单「{}」（{} 首）",
             pl.name,
             pl.songs.len()
         );
@@ -1617,7 +1439,7 @@ async fn run_menu_action(app: &mut App, deps: &TuiDeps) {
                 app.status_message = "没有可重命名的歌单".into();
             }
         }
-        // 和 D 键同一套二次确认：菜单选一次只是 arm，再按 D 确认
+        // 和 x 键同一套二次确认：菜单选一次只是 arm，再按 x 确认
         MenuAction::DeletePlaylist => delete_current_playlist(app, deps),
         MenuAction::SetMode(m) => {
             app.queue.set_mode(m);
@@ -1760,7 +1582,7 @@ fn close_overlay(app: &mut App, kind: OverlayKind) {
         }
         OverlayKind::Help => app.show_help = false,
         OverlayKind::Login => app.show_login = false,
-        OverlayKind::Settings => close_settings(app),
+        OverlayKind::Settings => app.show_settings = false,
         OverlayKind::ContextMenu => app.context_menu = None,
     }
 }
@@ -1791,7 +1613,8 @@ fn handle_wheel(app: &mut App, x: u16, y: u16, lines: i32) {
                     m.cursor = clamp_move(m.cursor, lines, len);
                 }
             }
-            OverlayKind::Queue | OverlayKind::Help | OverlayKind::Login | OverlayKind::Settings => {}
+            OverlayKind::Queue | OverlayKind::Help | OverlayKind::Login | OverlayKind::Settings => {
+            }
         }
         return;
     }
@@ -2034,7 +1857,7 @@ async fn search_all(api: &ApiClient, keyword: &str, prefer: Platform) -> Result<
 /// `delta`: -1 上移，+1 下移。仅在焦点为歌曲列表时生效。
 fn move_selected_song(app: &mut App, deps: &TuiDeps, delta: i32) -> Result<()> {
     if app.focus != FocusPane::Songs {
-        app.status_message = "搜索结果里不能调序，Esc 返回歌单后再试（K/J 或 Ctrl+↑/↓）".into();
+        app.status_message = "搜索结果里不能调序，Esc 返回歌单后再试（Ctrl+↑/↓）".into();
         return Ok(());
     }
     let Some(pl) = app.playlists.get(app.playlist_cursor) else {
