@@ -7,7 +7,9 @@ use netease_qq_music_api::MusicClient;
 
 #[tokio::main]
 async fn main() {
-    let path = std::env::args().nth(1).expect("usage: qq_refresh_probe <qq_token.json>");
+    let path = std::env::args()
+        .nth(1)
+        .expect("usage: qq_refresh_probe <qq_token.json>");
     let text = std::fs::read_to_string(&path).expect("read token file");
     let token: LoginToken = serde_json::from_str(&text).expect("parse token");
     let LoginToken::Tencent(t) = &token else {
@@ -28,7 +30,14 @@ async fn main() {
     println!("session   过期: {}", fmt(t.session_expires_at()));
 
     let client = MusicClient::new();
-    match client.login().platform(Platform::Tencent).refresh().token(t).send().await {
+    match client
+        .login()
+        .platform(Platform::Tencent)
+        .refresh()
+        .token(t)
+        .send()
+        .await
+    {
         Ok(LoginToken::Tencent(nt)) => {
             println!("REFRESH OK: 新 music_key 过期: {}", fmt(nt.expires_at()));
         }
