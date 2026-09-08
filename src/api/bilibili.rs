@@ -331,7 +331,7 @@ impl BilibiliClient {
     }
 
     fn check_body(&self, v: &Value) -> Result<()> {
-        let code = v.get("code").and_then(|c| c.as_i64()).unwrap_or(-1);
+        let code = body_code(v);
         let msg = v
             .get("message")
             .and_then(|m| m.as_str())
@@ -559,8 +559,22 @@ impl BilibiliClient {
         let v = self
             .get_json(&format!("{API}/x/web-interface/view"), &params, true)
             .await?;
+        if body_code(&v) == -404 {
+            return Err(anyhow::Error::new(VideoNotFound));
+        }
         self.check_body(&v)?;
         Ok(v["data"].clone())
+    }
+
+    /// 详情不可用时的兜底：只取分 P/cid，足够定位与取流；
+    /// UP 主等详情独有字段留空，由调用方沿用搜索结果里的元数据。
+    async fn pagelist(&self, bvid: &str) -> Result<Value> {
+        let params = vec![("bvid".to_string(), bvid.to_string())];
+        let v = self
+            .get_json(&format!("{API}/x/player/pagelist"), &params, true)
+            .await?;
+        self.check_body(&v)?;
+        Ok(pagelist_as_view(&v["data"]))
     }
 
     /// 解析输入（BV/AV/URL/分P 或已规范化的歌单 ID）并定位 cid。
@@ -586,7 +600,15 @@ impl BilibiliClient {
     async fn view_for_ref(&self, reference: &VideoRef) -> Result<(String, Value)> {
         let (bvid, data) = match reference {
             VideoRef::Bvid { bvid, .. } => {
-                let data = self.view(bvid, None).await?;
+                let data = match self.view(bvid, None).await {
+                    Ok(d) => d,
+                    Err(e) if e.is::<VideoNotFound>() => {
+                        warn!(bvid = %bvid, "视频详情不可用，改用 pagelist 兜底");
+                        // 兜底也失败时保留原始 -404，避免掩盖真正的原因
+                        self.pagelist(bvid).await.map_err(|_| e)?
+                    }
+                    Err(e) => return Err(e),
+                };
                 (bvid.clone(), data)
             }
             VideoRef::Av { aid, .. } => {
@@ -1076,6 +1098,36 @@ pub fn pick_best_audio_urls(audio: &[Value]) -> Vec<String> {
         .collect()
 }
 
+/// 响应体业务码；缺失按失败处理。
+fn body_code(v: &Value) -> i64 {
+    v.get("code").and_then(|c| c.as_i64()).unwrap_or(-1)
+}
+
+/// pagelist 的 data 数组与详情接口的 `pages` 同构，包一层即可复用同一套解析。
+/// 详情独有的 owner/tname/pic 无从补齐；标题用首 P 兜住（单 P 视频的 part
+/// 即视频标题），否则下游拼出的曲名会缺一截。
+fn pagelist_as_view(list: &Value) -> Value {
+    let title = list
+        .get(0)
+        .and_then(|p| p.get("part"))
+        .and_then(|t| t.as_str())
+        .unwrap_or("");
+    serde_json::json!({ "title": title, "pages": list.clone() })
+}
+
+/// 详情接口 -404。部分版权受限稿件只屏蔽详情，播放器链路仍放行，
+/// 因此单独成型，让上层能据此走 pagelist 兜底而不误伤其他错误。
+#[derive(Debug)]
+struct VideoNotFound;
+
+impl std::fmt::Display for VideoNotFound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&map_api_error(-404, ""))
+    }
+}
+
+impl std::error::Error for VideoNotFound {}
+
 /// 平台错误码 → 可理解提示。
 fn map_api_error(code: i64, msg: &str) -> String {
     match code {
@@ -1454,6 +1506,43 @@ mod tests {
         let mut no_pages = v.clone();
         no_pages["data"].as_object_mut().unwrap().remove("pages");
         assert!(map_parts(&no_pages["data"], "BV1xx411c7mD").is_err());
+    }
+
+    #[test]
+    fn fixture_pagelist_backfills_view_shape() {
+        // 详情接口对版权受限稿件返回 -404，但 pagelist 仍放行：
+        // 兜底数据要能喂给 map_view / map_parts 的同一套解析。
+        let v = fixture("pagelist_success.json");
+        let data = pagelist_as_view(&v["data"]);
+
+        let parts = map_parts(&data, "BV1xx411c7mD").unwrap();
+        assert_eq!(parts.parts.len(), 2);
+        assert_eq!(parts.parts[0].cid, 700001);
+        assert_eq!(parts.parts[0].part, "上篇");
+        assert_eq!(parts.parts[1].page, 2);
+        assert_eq!(parts.parts[1].duration_ms, Some(150_000));
+        // 标题用首 P 兜住，避免下游拼出「（P1·…）」这种缺头的曲名
+        assert_eq!(parts.title, "上篇");
+        // owner/tname/pic 详情独有，无从补齐
+        assert!(parts.author.is_empty());
+        assert_eq!(parts.tname, None);
+        assert_eq!(parts.pic, None);
+
+        // 单 P 定位走同一份数据
+        let one = map_view(&data, "BV1xx411c7mD", 2).unwrap();
+        assert_eq!(one.cid, 700002);
+        assert_eq!(one.page, 2);
+        assert_eq!(one.duration_ms, Some(150_000));
+        assert!(map_view(&data, "BV1xx411c7mD", 3).is_err());
+    }
+
+    #[test]
+    fn only_not_found_triggers_pagelist_fallback() {
+        // 仅 -404 兜底；风控/登录失效必须原样报错，不能被兜底掩盖
+        assert_eq!(body_code(&fixture("view_not_found.json")), -404);
+        assert_eq!(body_code(&fixture("risk_limited.json")), -412);
+        assert_eq!(body_code(&fixture("login_expired.json")), -101);
+        assert_eq!(body_code(&fixture("view_multi_page.json")), 0);
     }
 
     #[test]
