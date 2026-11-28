@@ -1220,6 +1220,7 @@ async fn cmd_tui(
         proxy,
         prefer,
         quality: mixly::quality_from_config(cfg),
+        ui: cfg.ui.clone(),
     })
     .await;
 

@@ -31,6 +31,8 @@ use super::app::{
     SearchTab, ViewMode,
 };
 use super::logo;
+use super::motion;
+use super::search::SourceStatus;
 use super::theme as t;
 use crate::models::{LoginState, Platform, Song};
 
@@ -58,6 +60,7 @@ const MARQUEE_GAP: &str = "    ";
 
 pub fn draw(f: &mut Frame, app: &mut App) {
     let area = f.area();
+    app.cover.begin_frame();
     // 暖色底：整屏铺一次，之后各区域只覆盖需要的色带。
     f.render_widget(Block::default().style(t::base()), area);
 
@@ -87,21 +90,24 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         && matches!((app.hits.song_name, app.mouse),
             (Some(r), Some((x, y))) if r.contains(Position::new(x, y)));
     if hover && !app.name_hovered {
-        app.marquee_epoch = Instant::now();
+        app.marquee_epoch = app.now;
     }
     app.name_hovered = hover;
     match app.view {
         ViewMode::List => draw_list_body(f, rows[2], app, &mut hits),
         ViewMode::Play => {
-            let phase = marquee_phase(app.marquee_epoch);
-            draw_play_body(f, rows[2], app, phase, &mut hits);
+            let phase = marquee_phase(app.marquee_epoch, app.now);
+            // 图形协议出封面时，这里拿到要放图的格子，登记给帧后的 flush
+            if let Some((url, rect)) = draw_play_body(f, rows[2], app, phase, &mut hits) {
+                app.cover.set_slot(&url, rect);
+            }
         }
     }
     rule(f, rows[3]);
     if player_h > 0 {
         draw_player(f, rows[4], app, &mut hits);
     }
-    draw_hints(f, rows[5], app);
+    draw_hints(f, rows[5], app, &mut hits);
 
     // 浮层按绘制顺序入列：后画的在上，命中测试从最顶层往回找
     if app.show_queue && app.view == ViewMode::List && !app.queue.is_empty() {
@@ -112,7 +118,10 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         hits.overlays.extend(draw_add_picker_overlay(f, area, app));
     }
     if app.show_help {
-        hits.overlays.extend(draw_help(f, area));
+        let (zone, max_scroll) = draw_help(f, area, app.help_scroll);
+        // 滚动量在这里夹住：事件层只管加减，不知道这一帧能显示几行
+        app.help_scroll = app.help_scroll.min(max_scroll);
+        hits.overlays.extend(zone);
     }
     if app.show_login {
         hits.overlays.extend(draw_login_overlay(f, area, app));
@@ -228,36 +237,179 @@ fn account_dot(ok: bool) -> Span<'static> {
     }
 }
 
-/// 加载中/播放中转圈，暂停时为静止点。
+/// 顶栏状态符号。时间基准是单调时钟而不是播放进度：加载时 time_pos 不走，
+/// 用它驱动的话恰恰在最需要反馈的时候停住不动。
+/// 有后台请求在等 → 快转；播放中 → 慢转；暂停 / 没在播 → 静止点。
+/// 「减少动态效果」下不转，换成静态符号。
 fn spinner(app: &App) -> &'static str {
-    const FRAMES: [&str; 8] = ["⣾", "⣽", "⣻", "⢿", "⡿", "⣟", "⣯", "⣷"];
-    if app.snap.paused || app.queue.current().is_none() {
-        return "·";
+    let elapsed = app.now.saturating_duration_since(app.started);
+    if app.busy() {
+        if app.reduce_motion {
+            "…"
+        } else {
+            motion::spinner_frame(elapsed, false)
+        }
+    } else if app.snap.paused || app.queue.current().is_none() {
+        "·"
+    } else if app.reduce_motion {
+        "♪"
+    } else {
+        motion::spinner_frame(elapsed, true)
     }
-    let i = ((app.snap.time_pos * 5.0) as usize) % FRAMES.len();
-    FRAMES[i]
 }
 
 // ── 快捷键行 ────────────────────────────────────────────────────────────
 
-fn draw_hints(f: &mut Frame, area: Rect, app: &App) {
+/// 底栏提示跟随「此刻按键会落到哪里」，优先级与事件层的分发顺序一致。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HintCtx {
+    /// 搜索 / 歌单名输入框
+    Input,
+    ContextMenu,
+    Help,
+    AddPicker,
+    Settings,
+    Login,
+    /// 分 P 面板持有焦点
+    Parts,
+    /// 分 P 面板开着但焦点在主列表
+    PartsBehind,
+    /// 播放页
+    Play,
+    /// 列表页 · 搜索结果
+    Search,
+    /// 列表页 · 歌单歌曲
+    Songs,
+}
+
+fn hint_ctx(app: &App) -> HintCtx {
+    if app.input_mode != InputMode::Normal {
+        HintCtx::Input
+    } else if app.context_menu.is_some() {
+        HintCtx::ContextMenu
+    } else if app.show_help {
+        HintCtx::Help
+    } else if !app.pending_add.is_empty() {
+        HintCtx::AddPicker
+    } else if app.show_settings {
+        HintCtx::Settings
+    } else if app.show_login {
+        HintCtx::Login
+    } else if app.parts.is_some() {
+        if app.parts_focused {
+            HintCtx::Parts
+        } else {
+            HintCtx::PartsBehind
+        }
+    } else if app.view == ViewMode::Play {
+        HintCtx::Play
+    } else if app.searching() {
+        HintCtx::Search
+    } else {
+        HintCtx::Songs
+    }
+}
+
+/// 各焦点下的操作提示，按重要程度排序：窄窗从后往前丢，最常用的留到最后。
+fn hints(ctx: HintCtx) -> &'static [(&'static str, &'static str)] {
+    match ctx {
+        HintCtx::Input => &[("Enter", "确认"), ("Esc", "取消"), ("粘贴", "多行并成一行")],
+        HintCtx::ContextMenu => &[("j/k", "选择"), ("Enter", "执行"), ("Esc", "关闭")],
+        HintCtx::Help => &[("j/k", "滚动"), ("?", "关闭")],
+        HintCtx::AddPicker => &[("j/k", "选歌单"), ("Enter", "加入"), ("Esc", "取消")],
+        HintCtx::Settings => &[("Enter", "切换优先平台"), ("s/Esc", "关闭")],
+        HintCtx::Login => &[("i/Esc", "关闭")],
+        HintCtx::Parts => &[
+            ("j/k", "选 P"),
+            ("Enter", "从此 P 连播"),
+            ("a", "加此 P"),
+            ("Ctrl+a", "加全部"),
+            ("Tab", "回主列表"),
+            ("p/Esc", "关闭"),
+        ],
+        HintCtx::PartsBehind => &[
+            ("Tab", "进分 P 面板"),
+            ("j/k", "移动"),
+            ("Enter", "播放"),
+            ("Ctrl+a", "加全部 P"),
+            ("p/Esc", "关面板"),
+        ],
+        HintCtx::Play => &[
+            ("空格", "暂停"),
+            ("n/b", "切歌"),
+            ("h/l", "±5s"),
+            ("+/-", "音量"),
+            ("v", "列表"),
+            ("m", "模式"),
+            ("/", "搜索"),
+            ("s", "设置"),
+        ],
+        HintCtx::Search => &[
+            ("j/k", "移动"),
+            ("Enter", "播放"),
+            ("a", "加入歌单"),
+            ("Tab", "切源"),
+            ("Esc", "返回歌单"),
+            ("p", "分 P"),
+            ("/", "再搜"),
+            ("v", "播放页"),
+        ],
+        HintCtx::Songs => &[
+            ("j/k", "移动"),
+            ("Enter", "播放"),
+            ("/", "搜索"),
+            ("Tab", "切歌单"),
+            ("v", "播放页"),
+            ("d", "删除"),
+            ("p", "分 P"),
+            ("u", "队列"),
+            ("c/r", "新建/重命名"),
+            ("s", "设置"),
+        ],
+    }
+}
+
+/// 底栏：左边是当前焦点下的操作提示（放得下几条画几条），右端固定一个帮助入口。
+/// 入口先占位再排提示，所以再窄也在；它同时是鼠标命中区，点一下等于按 `?`。
+fn draw_hints(f: &mut Frame, area: Rect, app: &App, hits: &mut HitZones) {
     f.render_widget(Block::default().style(t::strip()), area);
-    let text = match app.view {
-        ViewMode::List => {
-            " j / k 移动   Tab/[/] 切歌单   Enter 播放   d 删除   c/r 新建/重命名   a 选歌单加入   p 分P面板   u 队列   s 设置   / 搜索   v 播放页   ? 全部快捷键"
-        }
-        ViewMode::Play => {
-            " 空格 暂停   n / b 切歌   h / l ±5s   + / - 音量   m 模式   v 列表   s 设置   / 搜索   ? 全部快捷键"
-        }
+    let ctx = hint_ctx(app);
+    let entry = if ctx == HintCtx::Help {
+        "Esc 关闭 "
+    } else {
+        "? 帮助 "
     };
+    let width = area.width as usize;
+    let entry_w = str_width(entry).min(width);
+    // 提示与入口之间至少留 1 格
+    let budget = width.saturating_sub(entry_w + 1);
+
+    let mut left: Vec<Span> = Vec::new();
+    let mut used = 0usize;
+    for (key, desc) in hints(ctx) {
+        // 「 键 说明  」
+        let w = 1 + str_width(key) + 1 + str_width(desc) + 2;
+        if used + w > budget {
+            break;
+        }
+        left.push(Span::styled(format!(" {key}"), t::dim()));
+        left.push(Span::styled(format!(" {desc}  "), t::faint()));
+        used += w;
+    }
+    let right = vec![Span::styled(trunc(entry, entry_w), t::accent())];
     f.render_widget(
-        Paragraph::new(Line::from(Span::styled(
-            trunc(text, area.width as usize),
-            t::faint(),
-        )))
-        .style(t::strip()),
+        Paragraph::new(spread(left, right, area.width)).style(t::strip()),
         area,
     );
+    // 帮助已经开着（入口变成「Esc 关闭」）或正在输入时不登记：那时点它没有「打开帮助」的含义
+    if !matches!(ctx, HintCtx::Help | HintCtx::Input) && entry_w > 0 {
+        hits.help_hint = Some(Rect {
+            x: area.x + area.width - entry_w as u16,
+            y: area.y,
+            width: entry_w as u16,
+            height: 1,
+        });
+    }
 }
 
 // ── 列表页（方案 C · 全宽单表）──────────────────────────────────────────
@@ -357,11 +509,50 @@ fn draw_list_body(f: &mut Frame, area: Rect, app: &App, hits: &mut HitZones) {
         );
     }
 
+    // 搜索态的空列表要说清楚是「还在搜」还是「真没有」
+    if searching && songs.is_empty() && !app.search.sources.is_empty() {
+        let msg = if app.search.tab_pending(app.search_tab) {
+            format!("  正在搜索「{}」…", app.search.keyword)
+        } else if app.search_results.has_any() {
+            "  这个来源没有结果，Tab 看另一个来源".to_string()
+        } else if app.search.pending() > 0 {
+            "  这个来源没有结果，其它来源还在搜索…".to_string()
+        } else {
+            "  没有找到结果，按 / 换个关键词".to_string()
+        };
+        f.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                trunc(&msg, list_area.width as usize),
+                t::faint(),
+            ))),
+            list_area,
+        );
+    }
+
     hits.song_rows = Some(RowZone {
         area: list_area,
         first_row: start,
         len: songs.len(),
     });
+}
+
+/// 搜索态标签行右侧的分平台状态：「QQ 15 · 网易云 搜索中 · B站 未登录」。
+fn search_status(app: &App) -> String {
+    app.search
+        .sources
+        .iter()
+        .map(|slot| {
+            let state = match &slot.status {
+                SourceStatus::Pending => "搜索中".to_string(),
+                SourceStatus::Done => slot.songs.len().to_string(),
+                SourceStatus::Failed(_) => "失败".to_string(),
+                SourceStatus::Skipped => "未登录".to_string(),
+                SourceStatus::Cancelled => "已取消".to_string(),
+            };
+            format!("{} {state}", slot.platform.label_zh())
+        })
+        .collect::<Vec<_>>()
+        .join(" · ")
 }
 
 /// 歌单标签行；正在看搜索结果时换成两个源标签（音乐 / B站）。
@@ -375,7 +566,12 @@ fn draw_playlist_tabs(f: &mut Frame, area: Rect, app: &App, hits: &mut HitZones)
             (SearchTab::Music, app.search_results.music.len()),
             (SearchTab::Bilibili, app.search_results.bilibili.len()),
         ] {
-            let label = format!(" {} {} ", tab.label(), n);
+            // 这个标签下还有平台没回来：数字后面跟一个等待记号
+            let label = if app.search.tab_pending(tab) {
+                format!(" {} {} … ", tab.label(), n)
+            } else {
+                format!(" {} {} ", tab.label(), n)
+            };
             let w = str_width(&label);
             // 命中区与歌单标签同款：行首 1 格缩进 + 已排宽度（含 label 自带空格）
             hits.search_tabs.push((
@@ -398,10 +594,20 @@ fn draw_playlist_tabs(f: &mut Frame, area: Rect, app: &App, hits: &mut HitZones)
                 },
             ));
         }
+        // 右侧优先放分平台进度；没有进行过搜索或放不下时退回操作提示，再放不下就不放
+        let status = search_status(app);
+        let room = (area.width as usize).saturating_sub(1 + used + 2);
+        let right = if !status.is_empty() && str_width(&status) + 2 <= room {
+            format!("{status}  ")
+        } else if str_width(hint) <= room {
+            hint.to_string()
+        } else {
+            String::new()
+        };
         f.render_widget(
             Paragraph::new(spread(
                 spans,
-                vec![Span::styled(hint, t::faint())],
+                vec![Span::styled(right, t::faint())],
                 area.width,
             )),
             area,
@@ -952,10 +1158,46 @@ fn draw_context_menu(f: &mut Frame, area: Rect, app: &App) -> Option<OverlayZone
 
 // ── 播放页 ──────────────────────────────────────────────────────────────
 
-fn draw_play_body(f: &mut Frame, area: Rect, app: &App, phase: usize, hits: &mut HitZones) {
-    // 封面最多占一半宽度；由内嵌 PNG 按当前区域实时渲染，任何尺寸比例都正确。
-    let art = logo::render(area.width / 2, area.height.saturating_sub(2));
-    let art_w = logo::art_width(&art);
+/// 是否有浮层压在主体上（此时不能用图形协议出封面：图会盖住浮层文字）。
+fn overlay_open(app: &App) -> bool {
+    app.show_help
+        || app.show_login
+        || app.show_settings
+        || !app.pending_add.is_empty()
+        || app.context_menu.is_some()
+        || app.parts.is_some()
+}
+
+fn draw_play_body(
+    f: &mut Frame,
+    area: Rect,
+    app: &mut App,
+    phase: usize,
+    hits: &mut HitZones,
+) -> Option<(String, Rect)> {
+    // 封面最多占一半宽度。优先当前曲目的真实专辑封面（已下载好才有）；
+    // 没有封面地址 / 还没下完 / 下载失败 / 配置关闭时用内嵌 Logo，按区域实时渲染。
+    let max_w = area.width / 2;
+    let max_h = area.height.saturating_sub(2);
+    let cover_url = app.queue.current().and_then(|s| s.cover_url.clone());
+    let graphics_ok = !overlay_open(app);
+    let cover = app
+        .cover
+        .art(cover_url.as_deref(), max_w, max_h, graphics_ok);
+    let app: &App = app;
+    let (art_lines, art_w, graphics) = match cover {
+        Some(art) => (art.lines, art.width, art.graphics),
+        None => {
+            let art = logo::render(max_w, max_h);
+            let w = logo::art_width(&art);
+            let lines = art
+                .into_iter()
+                .map(|row| Line::from(Span::styled(row, Style::default().fg(t::ACCENT()))))
+                .collect();
+            (lines, w, false)
+        }
+    };
+    // 窄屏放不下「封面 + 信息块」就只留文字
     let cover_w = if art_w > 0 && area.width >= art_w + 44 {
         art_w + 6
     } else {
@@ -984,8 +1226,12 @@ fn draw_play_body(f: &mut Frame, area: Rect, app: &App, phase: usize, hits: &mut
     ])
     .split(area);
 
+    let mut graphics_slot = None;
     if cover_w > 0 {
-        draw_cover(f, cols[1], &art);
+        let art_rect = draw_cover(f, cols[1], art_lines, art_w);
+        if graphics {
+            graphics_slot = cover_url.as_deref().map(|url| (url.to_string(), art_rect));
+        }
     }
     f.render_widget(Paragraph::new(lines), cols[2]);
     // 和渲染共用 cols[2] 原点 + 行内偏移，命中区不会和显示错位
@@ -1015,18 +1261,36 @@ fn draw_play_body(f: &mut Frame, area: Rect, app: &App, phase: usize, hits: &mut
         width: str_width(&format!("模式 {}", app.queue.mode.label())) as u16,
         height: 1,
     });
+    graphics_slot
 }
 
-fn draw_cover(f: &mut Frame, area: Rect, art: &[String]) {
-    let pad_top = area.height.saturating_sub(art.len() as u16) / 2;
+/// 把封面（专辑图或 Logo）垂直居中画进 `area`，左侧留 1 格。返回图案实际占的格子，
+/// 图形协议出图时就往这块格子上放。
+fn draw_cover(f: &mut Frame, area: Rect, art: Vec<Line<'static>>, art_w: u16) -> Rect {
+    let rows = (art.len() as u16).min(area.height);
+    let pad_top = area.height.saturating_sub(rows) / 2;
     let mut lines: Vec<Line> = (0..pad_top).map(|_| Line::raw("")).collect();
     for row in art {
-        lines.push(Line::from(Span::styled(
-            format!(" {row}"),
-            Style::default().fg(t::ACCENT()),
-        )));
+        let mut spans = vec![Span::raw(" ")];
+        spans.extend(row.spans);
+        lines.push(Line::from(spans));
     }
     f.render_widget(Paragraph::new(lines), area);
+    Rect {
+        x: area.x + 1,
+        y: area.y + pad_top,
+        width: art_w.min(area.width.saturating_sub(1)),
+        height: rows,
+    }
+}
+
+/// 歌名样式：切曲后的短时间内从浅色淡入到正文色（局部、一次性）。
+fn song_name_style(app: &App) -> Style {
+    let fg = match app.song_progress() {
+        Some(p) => motion::lerp_color(t::FAINT(), t::TEXT(), motion::ease_out(p)),
+        None => t::TEXT(),
+    };
+    Style::default().fg(fg).add_modifier(Modifier::BOLD)
 }
 
 /// 歌名/进度条/音量格在 `now_playing_lines` 返回行里的位置：行下标（含顶部居中
@@ -1084,13 +1348,13 @@ fn now_playing_lines(
         Line::from(vec![
             Span::raw("  "),
             Span::styled(
-                // 歌名只在鼠标悬浮时滚动展示全名，平时截断
-                if app.name_hovered {
+                // 歌名只在鼠标悬浮时滚动展示全名，平时截断；「减少动态效果」下不滚
+                if app.name_hovered && !app.reduce_motion {
                     marquee(&name, inner, phase)
                 } else {
                     trunc(&name, inner)
                 },
-                Style::default().fg(t::TEXT()).add_modifier(Modifier::BOLD),
+                song_name_style(app),
             ),
         ]),
         Line::from(vec![
@@ -1167,17 +1431,22 @@ fn now_playing_lines(
 }
 
 /// 当前行居中的 n 行歌词，行间留空；共 2n-1 行。
+///
+/// 换行过渡（约四分之一秒，只动这几行）：新的当前行从次要色渐变到强调色，刚离开的
+/// 那行反向褪色；正常推进到下一行时，前半程整体停在「还差一格没滚到位」的中间位置，
+/// 看起来像上滑了一格。过渡结束或「减少动态效果」时就是静态的最终版式。
 fn lyric_lines(app: &App, n: usize, width: usize) -> Vec<Line<'static>> {
     if app.lyrics.lines.is_empty() {
         return vec![Line::from(Span::styled("  （暂无歌词）", t::faint()))];
     }
     let cur = app.lyrics.current_index.unwrap_or(0) as isize;
     let half = (n / 2) as isize;
-    let mut out = Vec::with_capacity(2 * n);
-    for i in (cur - half)..=(cur + half) {
-        if i > cur - half {
-            out.push(Line::raw(""));
-        }
+    let anim = app
+        .lyric_progress()
+        .map(|(p, slide)| (motion::ease_out(p), slide));
+    let mid_slide = n >= 3 && matches!(anim, Some((p, true)) if p < 0.5);
+
+    let line_at = |i: isize| -> Line<'static> {
         let text = app
             .lyrics
             .lines
@@ -1186,17 +1455,42 @@ fn lyric_lines(app: &App, n: usize, width: usize) -> Vec<Line<'static>> {
             .map(|(_, s)| s.clone())
             .unwrap_or_default();
         let dist = (i - cur).abs();
-        let style = if dist == 0 {
-            t::bold_accent()
-        } else if dist == 1 {
-            t::dim()
-        } else {
-            t::faint()
+        let style = match anim {
+            Some((p, _)) if dist == 0 => Style::default()
+                .fg(motion::lerp_color(t::DIM(), t::ACCENT(), p))
+                .add_modifier(if p >= 0.5 {
+                    Modifier::BOLD
+                } else {
+                    Modifier::empty()
+                }),
+            Some((p, true)) if i == cur - 1 => {
+                Style::default().fg(motion::lerp_color(t::ACCENT(), t::DIM(), p))
+            }
+            _ if dist == 0 => t::bold_accent(),
+            _ if dist == 1 => t::dim(),
+            _ => t::faint(),
         };
-        out.push(Line::from(vec![
+        Line::from(vec![
             Span::raw("  "),
             Span::styled(trunc(&text, width), style),
-        ]));
+        ])
+    };
+
+    let mut out = Vec::with_capacity(2 * n);
+    if mid_slide {
+        // 中间位置：每行都比最终位置低一格，最下面那行还没滚进来
+        for i in (cur - half)..(cur + half) {
+            out.push(Line::raw(""));
+            out.push(line_at(i));
+        }
+        out.push(Line::raw(""));
+    } else {
+        for i in (cur - half)..=(cur + half) {
+            if i > cur - half {
+                out.push(Line::raw(""));
+            }
+            out.push(line_at(i));
+        }
     }
     out
 }
@@ -1235,7 +1529,7 @@ fn draw_player(f: &mut Frame, area: Rect, app: &App, hits: &mut HitZones) {
             ),
             Span::styled(
                 trunc(&name, (area.width / 3) as usize),
-                Style::default().fg(t::TEXT()).add_modifier(Modifier::BOLD),
+                song_name_style(app),
             ),
             Span::raw("   "),
             Span::styled(trunc(&sub, (area.width / 2) as usize), t::dim()),
@@ -1516,28 +1810,37 @@ fn draw_settings_overlay(f: &mut Frame, area: Rect, app: &App) -> Option<Overlay
 
 // ── 帮助浮层（? / F1 打开，? 或 Esc 关闭）──────────────────────────────────
 
-fn draw_help(f: &mut Frame, area: Rect) -> Option<OverlayZone> {
-    let rows: [(&str, &str, &str, &str); 13] = [
-        ("j / k", "上下移动", "/", "搜索三平台"),
-        ("Tab / ]", "切歌单/搜索源/分P焦点", "a", "选歌单加入"),
-        ("[", "反向切歌单/搜索源", "Ctrl+a", "整个视频选歌单加入"),
-        ("d / x", "删歌 / 删歌单(二确认)", "右键", "上下文菜单"),
-        ("Enter", "播放选中", "Ctrl+↑↓", "歌单内调序"),
-        ("空格", "暂停/继续（可点击）", "u", "播放队列浮层"),
-        ("n / b", "下一首/上一首", "p", "分 P 面板"),
-        (
-            "h / l",
-            "进度 ±5s（可拖进度条）",
-            "m",
-            "循环模式（可点/右键选）",
-        ),
-        ("+ / -", "音量 ±5（可点音量格）", "v", "列表 / 播放页"),
-        ("i", "登录状态", "s", "设置（优先平台）"),
-        ("双击", "播放歌曲/分P", "单击", "选中歌曲/分P/标签"),
-        ("滚轮", "滚动列表", "c / r", "新建 / 重命名歌单"),
-        ("Esc / q", "返回歌单 / 退出", "? / F1", "全部快捷键"),
-    ];
+/// 全部快捷键：每行左右两组（按键, 说明）。宽屏按两栏排，窄屏拆成单列。
+const HELP_ROWS: [(&str, &str, &str, &str); 14] = [
+    ("j / k", "上下移动", "/", "搜索三平台"),
+    ("Tab / ]", "切歌单/搜索源/分P焦点", "a", "选歌单加入"),
+    ("[", "反向切歌单/搜索源", "Ctrl+a", "整个视频选歌单加入"),
+    ("d / x", "删歌 / 删歌单(二确认)", "右键", "上下文菜单"),
+    ("Enter", "播放选中", "Ctrl+↑↓", "歌单内调序"),
+    ("空格", "暂停/继续（可点击）", "u", "播放队列浮层"),
+    ("n / b", "下一首/上一首", "p", "分 P 面板"),
+    (
+        "h / l",
+        "进度 ±5s（可拖进度条）",
+        "m",
+        "循环模式（可点/右键选）",
+    ),
+    ("+ / -", "音量 ±5（可点音量格）", "v", "列表 / 播放页"),
+    ("i", "登录状态", "s", "设置（优先平台）"),
+    ("双击", "播放歌曲/分P", "单击", "选中歌曲/分P/标签"),
+    ("滚轮", "滚动列表", "c / r", "新建 / 重命名歌单"),
+    (
+        "粘贴",
+        "输入框内多行并成一行",
+        "底栏 ?",
+        "点击也能打开本帮助",
+    ),
+    ("Esc / q", "返回歌单 / 退出", "? / F1", "全部快捷键"),
+];
 
+/// 帮助浮层。放得下就用原来的宽屏两栏版；宽或高不够时换成紧凑单列、可滚动。
+/// 返回 (命中区, 最大可滚动行数)，后者供调用方把滚动量夹到合法范围。
+fn draw_help(f: &mut Frame, area: Rect, scroll: usize) -> (Option<OverlayZone>, usize) {
     // 列宽按显示宽度（中文占 2 格）计：cell() 负责截断 + 补齐，
     // 不能用 `{:<w$}` —— 它按字符数补，中文会把列顶歪。
     const K_W: usize = 8; // 按键列
@@ -1547,9 +1850,14 @@ fn draw_help(f: &mut Frame, area: Rect) -> Option<OverlayZone> {
     const D2_W: usize = 26;
 
     let prefix_w = INDENT.len() + K_W + D_W + GAP.len() + K_W;
-    let w = ((prefix_w + D2_W + 2) as u16).min(area.width.saturating_sub(4)); // +2 边框
-    let h = (rows.len() as u16 + 3).min(area.height.saturating_sub(2)); // 顶部空行 + 上下边框
-    let rect = centered_rect(area, w, h, 0, 0)?;
+    let w = (prefix_w + D2_W + 2) as u16; // +2 边框
+    let h = HELP_ROWS.len() as u16 + 3; // 顶部空行 + 上下边框
+    if area.width < w + 4 || area.height < h + 2 {
+        return draw_help_compact(f, area, scroll);
+    }
+    let Some(rect) = centered_rect(area, w, h, 0, 0) else {
+        return (None, 0);
+    };
 
     let inner = overlay_block(
         f,
@@ -1559,10 +1867,9 @@ fn draw_help(f: &mut Frame, area: Rect) -> Option<OverlayZone> {
         t::line(),
     );
 
-    // 终端太窄时右说明列跟着收缩，绝不顶破边框
     let d2_w = (inner.width as usize).saturating_sub(prefix_w);
     let mut lines: Vec<Line> = vec![Line::raw("")];
-    for (k1, d1, k2, d2) in rows {
+    for (k1, d1, k2, d2) in HELP_ROWS {
         lines.push(Line::from(vec![
             Span::raw(INDENT),
             Span::styled(cell(k1, K_W), t::bold_accent()),
@@ -1578,11 +1885,83 @@ fn draw_help(f: &mut Frame, area: Rect) -> Option<OverlayZone> {
         ]));
     }
     f.render_widget(Paragraph::new(lines), inner);
-    Some(OverlayZone {
-        kind: OverlayKind::Help,
+    (
+        Some(OverlayZone {
+            kind: OverlayKind::Help,
+            rect,
+            rows: None,
+        }),
+        0,
+    )
+}
+
+/// 窄窗 / 矮窗下的帮助：一行一条「按键 说明」，内容比窗口高就滚动（j/k、方向键、滚轮），
+/// 右侧滚动条标出位置。
+fn draw_help_compact(f: &mut Frame, area: Rect, scroll: usize) -> (Option<OverlayZone>, usize) {
+    const K_W: usize = 9;
+    let entries: Vec<(&str, &str)> = HELP_ROWS
+        .iter()
+        .flat_map(|(k1, d1, k2, d2)| [(*k1, *d1), (*k2, *d2)])
+        .collect();
+
+    let w = 46.min(area.width.saturating_sub(2));
+    let h = (entries.len() as u16 + 2).min(area.height.saturating_sub(2));
+    let Some(rect) = centered_rect(area, w, h, 14, 3) else {
+        return (None, 0);
+    };
+    let view_h = (h - 2) as usize;
+    let max_scroll = entries.len().saturating_sub(view_h);
+    let scroll = scroll.min(max_scroll);
+    let footer = if max_scroll > 0 {
+        " j/k 滚动 · Esc 关闭 "
+    } else {
+        " ? 或 Esc 关闭 "
+    };
+    let inner = overlay_block(
+        f,
         rect,
-        rows: None,
-    })
+        Span::styled(" 快捷键 ", t::bold_accent()),
+        footer,
+        t::line(),
+    );
+
+    let bar = u16::from(max_scroll > 0);
+    let desc_w = (inner.width.saturating_sub(bar) as usize).saturating_sub(1 + K_W);
+    let lines: Vec<Line> = entries
+        .iter()
+        .skip(scroll)
+        .take(view_h)
+        .map(|(key, desc)| {
+            Line::from(vec![
+                Span::raw(" "),
+                Span::styled(cell(key, K_W), t::bold_accent()),
+                Span::styled(cell(desc, desc_w), t::dim()),
+            ])
+        })
+        .collect();
+    f.render_widget(Paragraph::new(lines), inner);
+    if max_scroll > 0 {
+        let mut state = ScrollbarState::new(max_scroll).position(scroll);
+        f.render_stateful_widget(
+            Scrollbar::new(ScrollbarOrientation::VerticalRight)
+                .begin_symbol(None)
+                .end_symbol(None)
+                .track_symbol(Some("│"))
+                .thumb_symbol("█")
+                .track_style(t::line())
+                .thumb_style(Style::default().fg(t::ACCENT())),
+            inner,
+            &mut state,
+        );
+    }
+    (
+        Some(OverlayZone {
+            kind: OverlayKind::Help,
+            rect,
+            rows: None,
+        }),
+        max_scroll,
+    )
 }
 
 // ── 工具 ────────────────────────────────────────────────────────────────
@@ -1674,8 +2053,9 @@ fn trunc(s: &str, max: usize) -> String {
     out
 }
 /// 跑马灯时钟：从 epoch 起每 250ms 走一显示格，开头先静止几拍再滚动。
-fn marquee_phase(epoch: Instant) -> usize {
-    ((epoch.elapsed().as_millis() / MARQUEE_FRAME_MS) as usize).saturating_sub(MARQUEE_DWELL)
+fn marquee_phase(epoch: Instant, now: Instant) -> usize {
+    ((now.saturating_duration_since(epoch).as_millis() / MARQUEE_FRAME_MS) as usize)
+        .saturating_sub(MARQUEE_DWELL)
 }
 
 /// 超长名字的横向滚动：放得下就原样返回；否则在「名字 + 间隔」的循环上取一个
@@ -1732,8 +2112,11 @@ mod tests {
     use crate::models::{LoginState, LyricsState, Platform, PlatformLoginInfo, Playlist, Quality};
     use crate::playlist::PlayQueue;
     use crate::tui::app::FocusPane;
+    use crate::tui::app::LyricAnim;
+    use crate::tui::cover::{CoverMode, CoverReply, CoverState};
     use ratatui::backend::TestBackend;
     use ratatui::Terminal;
+    use std::time::Duration;
 
     fn width_of(spans: &[Span]) -> usize {
         spans.iter().map(|s| s.width()).sum()
@@ -1756,77 +2139,40 @@ mod tests {
             .iter()
             .map(|n| song(n, Platform::Netease))
             .collect();
-        App {
-            playlists: vec![
-                Playlist {
-                    id: "a".into(),
-                    name: "我的收藏".into(),
-                    songs: songs.clone(),
-                    created_at: 0,
-                    updated_at: 0,
-                },
-                Playlist {
-                    id: "b".into(),
-                    name: "通勤路上".into(),
-                    songs: vec![],
-                    created_at: 0,
-                    updated_at: 0,
-                },
-            ],
-            playlist_cursor: 0,
-            song_cursor: 1,
-            search_results: crate::tui::app::SearchResults {
-                music: vec![song("搜索命中", Platform::Qq)],
-                bilibili: Vec::new(),
+        let playlists = vec![
+            Playlist {
+                id: "a".into(),
+                name: "我的收藏".into(),
+                songs: songs.clone(),
+                created_at: 0,
+                updated_at: 0,
             },
-            search_tab: crate::tui::app::SearchTab::Music,
-            search_cursor: 0,
-            focus: FocusPane::Songs,
-            input_mode: InputMode::Normal,
-            input_buffer: String::new(),
-            queue: PlayQueue::from_songs(songs),
-            snap: crate::player::PlaybackSnapshot {
-                time_pos: 120.0,
-                duration: 269.0,
-                paused: false,
-                volume: Some(65.0),
-                eof: false,
+            Playlist {
+                id: "b".into(),
+                name: "通勤路上".into(),
+                songs: vec![],
+                created_at: 0,
+                updated_at: 0,
             },
-            lyrics: LyricsState::default(),
-            status_message: "正在播放 晴天".into(),
-            proxy_active: false,
-            error: None,
-            view: ViewMode::List,
-            hits: crate::tui::app::HitZones::default(),
-            last_click: None,
-            drag_seek: None,
-            marquee_epoch: Instant::now(),
-            mouse: None,
-            name_hovered: false,
-            context_menu: None,
-            confirm_delete_playlist: None,
-            show_queue: false,
-            show_login: false,
-            login_infos: Vec::new(),
-            login_task: None,
-            search_task: None,
-            load_task: None,
-            load_generation: 0,
-            show_help: false,
-            show_settings: false,
-            prefer: Platform::Qq,
-            parts: None,
-            parts_cursor: 0,
-            parts_focused: false,
-            add_picker_cursor: 0,
-            pending_add: Vec::new(),
-            quality: Quality::Exhigh,
-            login_netease: true,
-            login_qq: true,
-            login_bilibili: false,
-            last_progress_pos: 0.0,
-            last_progress_at: std::time::Instant::now(),
-        }
+        ];
+        let mut app = App::new(playlists, Platform::Qq, Quality::Exhigh);
+        app.song_cursor = 1;
+        app.search_results = crate::tui::app::SearchResults {
+            music: vec![song("搜索命中", Platform::Qq)],
+            bilibili: Vec::new(),
+        };
+        app.queue = PlayQueue::from_songs(songs);
+        app.snap = crate::player::PlaybackSnapshot {
+            time_pos: 120.0,
+            duration: 269.0,
+            paused: false,
+            volume: Some(65.0),
+            eof: false,
+        };
+        app.status_message = "正在播放 晴天".into();
+        app.login_netease = true;
+        app.login_qq = true;
+        app
     }
 
     /// 把 TestBackend 缓冲区里的可见文本拼出来，供内容断言用。
@@ -1880,6 +2226,394 @@ mod tests {
                         .unwrap_or_else(|e| panic!("{w}x{h} {view:?} 渲染失败: {e}"));
                 }
             }
+        }
+    }
+
+    fn render(app: &mut App, w: u16, h: u16) -> (Terminal<TestBackend>, String) {
+        let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+        term.draw(|f| draw(f, app))
+            .unwrap_or_else(|e| panic!("{w}x{h} 渲染失败: {e}"));
+        let text = buffer_text(&term);
+        (term, text)
+    }
+
+    /// 最后一行（底栏）的文本
+    fn hint_row(text: &str) -> String {
+        text.lines().last().unwrap_or("").to_string()
+    }
+
+    fn has_braille(text: &str) -> bool {
+        text.chars().any(|c| ('\u{2801}'..='\u{28FF}').contains(&c))
+    }
+
+    /// 底栏提示跟着焦点换内容。
+    #[test]
+    fn hints_follow_the_current_focus() {
+        let mut app = demo_app();
+        let row = hint_row(&render(&mut app, 120, 34).1);
+        for want in ["j/k 移动", "Enter 播放", "d 删除", "? 帮助"] {
+            assert!(row.contains(want), "歌单列表缺「{want}」: {row}");
+        }
+
+        app.focus = FocusPane::Search;
+        let row = hint_row(&render(&mut app, 120, 34).1);
+        assert!(
+            row.contains("a 加入歌单") && row.contains("Tab 切源"),
+            "{row}"
+        );
+        assert!(!row.contains("d 删除"), "搜索结果不能删除: {row}");
+
+        app.parts = Some(crate::api::VideoParts {
+            bvid: "BV1xx411c7mD".into(),
+            title: "示例合集".into(),
+            author: "UP".into(),
+            tname: None,
+            pic: None,
+            parts: (1..=3)
+                .map(|i| crate::api::VideoPart {
+                    page: i,
+                    cid: i as u64,
+                    part: format!("第 {i} 讲"),
+                    duration_ms: None,
+                })
+                .collect(),
+        });
+        app.parts_focused = true;
+        let row = hint_row(&render(&mut app, 120, 34).1);
+        assert!(
+            row.contains("j/k 选 P") && row.contains("a 加此 P"),
+            "{row}"
+        );
+        app.parts_focused = false;
+        let row = hint_row(&render(&mut app, 120, 34).1);
+        assert!(row.contains("Tab 进分 P 面板"), "{row}");
+        app.parts = None;
+
+        app.view = ViewMode::Play;
+        let row = hint_row(&render(&mut app, 120, 34).1);
+        assert!(
+            row.contains("空格 暂停") && row.contains("n/b 切歌"),
+            "{row}"
+        );
+        assert!(!row.contains("j/k 移动"), "播放页没有列表可移动: {row}");
+
+        app.input_mode = InputMode::Search;
+        let row = hint_row(&render(&mut app, 120, 34).1);
+        assert!(row.contains("Enter 确认") && row.contains("粘贴"), "{row}");
+        assert!(app.hits.help_hint.is_none(), "输入时底栏入口不可点");
+    }
+
+    /// 复现：原来的底栏是一整行文字从右边截断，「? 全部快捷键」排在最后，
+    /// 窄窗下最先消失。现在帮助入口固定在右端，再窄也在，而且可点。
+    #[test]
+    fn narrow_window_keeps_help_entry_and_its_hit_zone() {
+        for w in [80u16, 40, 24, 12] {
+            for view in [ViewMode::List, ViewMode::Play] {
+                let mut app = demo_app();
+                app.view = view;
+                let (term, text) = render(&mut app, w, 15);
+                let row = hint_row(&text);
+                assert!(
+                    row.contains("? 帮助"),
+                    "{w} 列 {view:?} 丢了帮助入口: {row:?}"
+                );
+
+                let zone = app.hits.help_hint.expect("帮助入口应登记命中区");
+                assert_eq!(zone.x + zone.width, w, "入口贴右端");
+                assert_eq!(zone.y, 14);
+                let buf = term.backend().buffer();
+                let under: String = (zone.x..zone.x + zone.width)
+                    .map(|x| buf[(x, zone.y)].symbol())
+                    .collect();
+                assert!(under.contains('?'), "命中区没盖住入口: {under:?}");
+            }
+        }
+        // 40 列还放得下最常用的两条
+        let mut app = demo_app();
+        let row = hint_row(&render(&mut app, 40, 15).1);
+        assert!(
+            row.contains("j/k 移动") && row.contains("Enter 播放"),
+            "{row}"
+        );
+    }
+
+    /// 宽屏保留两栏帮助；窄 / 矮窗口换成单列，可滚动到最后一条。
+    #[test]
+    fn help_is_two_columns_when_wide_and_scrollable_single_column_when_narrow() {
+        let mut app = demo_app();
+        app.show_help = true;
+        let text = render(&mut app, 120, 34).1;
+        assert!(
+            text.lines()
+                .any(|l| l.contains("上下移动") && l.contains("搜索三平台")),
+            "宽屏应左右两栏同排: {text}"
+        );
+        assert!(text.contains("全部快捷键"), "宽屏一屏显示全部");
+
+        // 窄窗：单列，一屏放不下
+        let text = render(&mut app, 50, 12).1;
+        assert!(text.contains("上下移动"), "{text}");
+        assert!(
+            !text
+                .lines()
+                .any(|l| l.contains("上下移动") && l.contains("搜索三平台")),
+            "窄窗应拆成单列: {text}"
+        );
+        assert!(!text.contains("全部快捷键"), "最后一条此时在窗口外");
+        assert!(text.contains("j/k 滚动"), "要提示可以滚动: {text}");
+
+        // 往下滚一行：第一条滚出去
+        app.help_scroll = 1;
+        let text = render(&mut app, 50, 12).1;
+        assert!(
+            !text.contains("上下移动") && text.contains("搜索三平台"),
+            "{text}"
+        );
+
+        // 滚过头会被夹在末尾，最后一条可见
+        app.help_scroll = 999;
+        let text = render(&mut app, 50, 12).1;
+        assert_eq!(app.help_scroll, HELP_ROWS.len() * 2 - 8, "50x12 可视 8 行");
+        assert!(text.contains("全部快捷键"), "{text}");
+
+        // 够宽但太矮同样走单列；回到宽屏后滚动量归零
+        let text = render(&mut app, 120, 12).1;
+        assert!(text.contains("j/k 滚动"), "{text}");
+        render(&mut app, 120, 34);
+        assert_eq!(app.help_scroll, 0);
+
+        for (w, h) in [(40u16, 10u16), (20, 8), (16, 5), (8, 3)] {
+            render(&mut app, w, h);
+        }
+    }
+
+    /// 转圈跟单调时钟走：播放进度不动（加载中）它也在转；减少动态效果时是静态符号。
+    #[test]
+    fn spinner_runs_on_monotonic_clock_and_respects_reduce_motion() {
+        let mut app = demo_app();
+        app.snap.paused = true;
+        assert_eq!(spinner(&app), "·", "暂停且无请求：静止");
+
+        app.search.begin("晴天", Platform::Qq, true); // 有请求在等
+        let before = spinner(&app);
+        app.now += Duration::from_millis(100);
+        let after = spinner(&app);
+        assert_ne!(before, after, "time_pos 没变，转圈也要前进");
+
+        app.reduce_motion = true;
+        assert_eq!(spinner(&app), "…");
+        app.now += Duration::from_millis(100);
+        assert_eq!(spinner(&app), "…", "减少动态效果：不转");
+        app.search.reset();
+        app.snap.paused = false;
+        assert_eq!(spinner(&app), "♪");
+    }
+
+    fn line_texts(lines: &[Line]) -> Vec<String> {
+        lines
+            .iter()
+            .map(|l| {
+                l.spans
+                    .iter()
+                    .map(|s| s.content.as_ref())
+                    .collect::<String>()
+                    .trim()
+                    .to_string()
+            })
+            .collect()
+    }
+
+    /// 歌词换行：前半程停在差一格的中间位置（上滑），后半程到位并变色，结束后与静态一致。
+    #[test]
+    fn lyric_change_slides_then_settles() {
+        let mut app = demo_app();
+        app.lyrics = LyricsState {
+            lines: (0..6).map(|i| (i as f64, format!("第{i}行"))).collect(),
+            current_index: Some(3),
+        };
+        let settled = lyric_lines(&app, 3, 40);
+        assert_eq!(line_texts(&settled), ["第2行", "", "第3行", "", "第4行"]);
+        assert_eq!(settled[2].spans[1].style, t::bold_accent());
+
+        app.lyric_anim = Some(LyricAnim {
+            at: app.now,
+            slide: true,
+        });
+        app.now += Duration::from_millis(30);
+        let mid = lyric_lines(&app, 3, 40);
+        assert_eq!(line_texts(&mid), ["", "第2行", "", "第3行", ""]);
+        assert_eq!(mid.len(), settled.len(), "行数不变，下面的布局不跳");
+        let fg = mid[3].spans[1].style.fg;
+        assert!(
+            fg != Some(t::ACCENT()) && fg != Some(t::DIM()),
+            "颜色在过渡中: {fg:?}"
+        );
+
+        app.now += Duration::from_millis(150);
+        let late = lyric_lines(&app, 3, 40);
+        assert_eq!(line_texts(&late), line_texts(&settled), "后半程已到位");
+
+        app.now += Duration::from_millis(200);
+        assert!(app.lyric_progress().is_none());
+        let done = lyric_lines(&app, 3, 40);
+        assert_eq!(done, settled, "过渡结束后与静态版式完全一致");
+
+        // 只有一行歌词位时不滑动，只变色
+        app.lyric_anim = Some(LyricAnim {
+            at: app.now,
+            slide: true,
+        });
+        assert_eq!(line_texts(&lyric_lines(&app, 1, 40)), ["第3行"]);
+    }
+
+    /// 切曲：歌名短暂淡入，结束后是正文色。
+    #[test]
+    fn song_name_fades_in_after_a_track_change() {
+        let mut app = demo_app();
+        assert_eq!(song_name_style(&app).fg, Some(t::TEXT()));
+        app.song_anim = Some(app.now);
+        assert_eq!(song_name_style(&app).fg, Some(t::FAINT()), "起点是浅色");
+        app.now += motion::SONG_ANIM;
+        assert_eq!(song_name_style(&app).fg, Some(t::TEXT()));
+    }
+
+    fn set_current_cover(app: &mut App, url: Option<&str>) {
+        let mut cur = app.queue.current().cloned().unwrap();
+        cur.cover_url = url.map(str::to_string);
+        app.queue.update_current(cur);
+    }
+
+    fn load_cover(app: &mut App, url: &str) {
+        let (generation, url) = app.cover.want(Some(url)).expect("应发起下载");
+        let image = image::RgbImage::from_pixel(64, 64, image::Rgb([200, 30, 30]));
+        assert!(app.cover.accept(CoverReply {
+            generation,
+            url,
+            image: Ok(image),
+        }));
+    }
+
+    /// 播放页封面：下载好才显示专辑图；没地址 / 没下完 / 配置关闭回落 Logo；
+    /// 窄屏两者都不画，只留文字。
+    #[test]
+    fn play_page_shows_album_cover_and_falls_back_to_logo() {
+        let url = "https://example.invalid/cover.jpg";
+        let mut app = demo_app();
+        app.view = ViewMode::Play;
+        app.snap.paused = true; // 顶栏转圈也是盲文字符，停掉免得干扰判断
+        app.cover = CoverState::new(CoverMode::Blocks);
+        set_current_cover(&mut app, Some(url));
+
+        // 还没下载完：Logo
+        let text = render(&mut app, 120, 34).1;
+        assert!(
+            has_braille(&text) && !text.contains('▀'),
+            "下载完成前应是 Logo"
+        );
+
+        // 下载完成：专辑图（半块字符格），Logo 让位
+        load_cover(&mut app, url);
+        let (term, text) = render(&mut app, 120, 34);
+        assert!(text.contains('▀') && !has_braille(&text), "应显示专辑封面");
+        let buf = term.backend().buffer();
+        let cell = (0..120u16)
+            .flat_map(|x| (0..34u16).map(move |y| (x, y)))
+            .map(|pos| &buf[pos])
+            .find(|c| c.symbol() == "▀")
+            .unwrap();
+        assert_eq!(cell.fg, ratatui::style::Color::Rgb(200, 30, 30));
+        assert!(text.contains("晴天"), "信息块还在");
+
+        // 窄屏：放不下「封面 + 信息块」，只留文字
+        let text = render(&mut app, 50, 20).1;
+        assert!(!text.contains('▀') && !has_braille(&text), "{text}");
+        assert!(text.contains("晴天"));
+
+        // 这首歌没有封面地址：Logo
+        set_current_cover(&mut app, None);
+        let text = render(&mut app, 120, 34).1;
+        assert!(has_braille(&text) && !text.contains('▀'));
+
+        // 配置关闭：即使缓存里有图也用 Logo
+        set_current_cover(&mut app, Some(url));
+        app.cover.mode = CoverMode::Off;
+        let text = render(&mut app, 120, 34).1;
+        assert!(has_braille(&text) && !text.contains('▀'));
+
+        // 有封面时各种尺寸都不越界
+        app.cover.mode = CoverMode::Blocks;
+        for (w, h) in [(200u16, 60u16), (80, 24), (60, 15), (40, 10), (20, 8)] {
+            render(&mut app, w, h);
+        }
+    }
+
+    /// kitty 模式：格子留空、帧后发图；浮层打开时改用字符格并撤掉图，不让图盖住浮层。
+    #[test]
+    fn kitty_cover_yields_to_overlays() {
+        let url = "https://example.invalid/cover.jpg";
+        let mut app = demo_app();
+        app.view = ViewMode::Play;
+        app.cover = CoverState::new(CoverMode::Kitty);
+        set_current_cover(&mut app, Some(url));
+        load_cover(&mut app, url);
+
+        let text = render(&mut app, 120, 34).1;
+        assert!(!text.contains('▀'), "图形协议出图时格子留空");
+        let mut out: Vec<u8> = Vec::new();
+        app.cover.flush_graphics(&mut out).unwrap();
+        assert!(String::from_utf8_lossy(&out).contains("a=T"), "帧后应发图");
+
+        app.show_help = true;
+        let text = render(&mut app, 120, 34).1;
+        assert!(text.contains('▀'), "浮层打开时退回字符格");
+        out.clear();
+        app.cover.flush_graphics(&mut out).unwrap();
+        assert!(
+            String::from_utf8_lossy(&out).contains("a=d"),
+            "并撤掉已放的图"
+        );
+    }
+
+    /// 搜索态标签行显示各平台进度；空列表说明是还在搜还是真没有。
+    #[test]
+    fn search_view_shows_per_source_progress() {
+        let mut app = demo_app();
+        app.search_results.clear();
+        app.focus = FocusPane::Search;
+        let (generation, _) = app.search.begin("晴天", Platform::Qq, false);
+
+        let text = render(&mut app, 120, 34).1;
+        for want in [
+            "QQ 搜索中",
+            "网易云 搜索中",
+            "B站 未登录",
+            "音乐 0 …",
+            "正在搜索「晴天」",
+        ] {
+            assert!(text.contains(want), "缺「{want}」: {text}");
+        }
+
+        assert!(app.search.accept(crate::tui::search::SearchReply {
+            generation,
+            platform: Platform::Netease,
+            result: Ok(vec![song("先到的歌", Platform::Netease)]),
+        }));
+        app.search_results = app.search.results();
+        let text = render(&mut app, 120, 34).1;
+        assert!(
+            text.contains("网易云 1") && text.contains("QQ 搜索中"),
+            "{text}"
+        );
+        assert!(text.contains("先到的歌"), "快源结果立即上屏");
+        assert!(text.contains("音乐 1 …"), "音乐标签下还有平台在等");
+
+        // B 站标签：未登录没发请求，不是「搜索中」
+        app.search_tab = SearchTab::Bilibili;
+        let text = render(&mut app, 120, 34).1;
+        assert!(text.contains("这个来源没有结果"), "{text}");
+
+        for (w, h) in [(80u16, 24u16), (40, 10), (20, 8)] {
+            render(&mut app, w, h);
         }
     }
 

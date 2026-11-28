@@ -193,12 +193,20 @@ mixly tui
 | `u` | Play queue overlay (parts of one video collapse into a tree) |
 | `v` | List view / now-playing view |
 | `i` | Login status (account / token expiry, live check for Bilibili) |
-| `?` / `F1` | All shortcuts |
+| `?` / `F1` | All shortcuts (single column in narrow windows, scroll with `j` / `k` or the wheel; the "? 帮助" entry at the right end of the bottom bar is clickable too) |
 | `Esc` | Close the parts panel / leave search results / quit |
 | `q` | Quit |
 
 Mouse: click selects a song, part or playlist tab, double-click plays; the wheel scrolls lists and
 overlays; the progress bar is clickable and draggable; so are the volume cells; right click as above.
+
+The bottom bar follows the current focus (playlist / search results / parts panel / now-playing) and always keeps the "? 帮助" entry, however narrow the window.
+
+Search results arrive per platform: whichever answers first is shown first, with per-platform progress on the right of the tab row. Early results are playable right away; results from the preferred platform still sort first when they arrive later, and a song you have already selected stays selected.
+
+Paste: pasting into the search box or the playlist-name box joins multiple lines into one; text pasted outside an input box is ignored instead of being run as shortcuts.
+
+The now-playing view shows the album cover of the current song (downloaded in the background through the configured proxy); without a cover, on a failed download or in a narrow window it falls back to the built-in logo or text only.
 
 ## Agent skill
 
@@ -245,11 +253,17 @@ Config directory (via `directories` crate):
     "url": "socks5://127.0.0.1:7890"
   },
   "player": { "mpv_path": "mpv" },
-  "theme": "organic"
+  "theme": "organic",
+  "ui": {
+    "reduce_motion": false,
+    "cover": "auto"
+  }
 }
 ```
 
 `quality`: Standard | Higher | Exhigh | Lossless; `preferred_platform`: qq | netease | bilibili.
+
+`ui` (the whole section is optional): set `reduce_motion` to `true` to turn off the lyric / track-change transitions, the spinner and the title marquee; `cover` controls the album cover on the now-playing view: `auto` (default — kitty graphics protocol in kitty / ghostty, colored character cells elsewhere) | `blocks` (always character cells) | `kitty` (always the kitty graphics protocol) | `off` (always the built-in logo).
 
 TUI theme: `theme` points to `theme/<name>.theme.toml` under the config directory. On first run the template `theme/organic.theme.toml` is written out — copy and rename it to customize; override only the colors you want (`[colors]`, 14 `#rrggbb` fields), the rest fall back to the built-in organic palette.
 
