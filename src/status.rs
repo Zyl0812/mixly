@@ -1,27 +1,32 @@
 //! 播放状态快照与 Claude Code status line 渲染。
 //!
 //! CLI 和 TUI 播放会话将快照写入配置目录下的 `now-playing.json`；
-//! `mixly status --claude` 读取并渲染两行/三行 ANSI 文本。本模块不含任何网络或播放器初始化。
+//! `mixly status --claude` 读取并渲染音乐行，空间充足时加一行歌词。本模块不含任何网络或播放器初始化。
 
 use std::fs;
 use std::path::Path;
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 
 /// now-playing.json 协议版本。
 pub const NOW_PLAYING_VERSION: u32 = 1;
 /// 渲染时超过该毫秒数未更新视为过期，不显示旧歌曲。
 pub const STALE_MS: u64 = 3000;
 /// 轨道最长显示格数。
-pub const TRACK_MAX: usize = 28;
-/// 两行模式需要轨道至少 12 格；放不下则切三行。
+pub const TRACK_MAX: usize = 24;
+const TRACK_MIN: usize = 8;
+/// 旧版两行布局的阈值，保留给已有调用方。
+#[deprecated(note = "the compact status line uses an 8-cell minimum track")]
 pub const TRACK_MIN_TWO_LINE: usize = 12;
 
-/// 珊瑚橘（spec 指定 #D97757）。
 const CORAL: &str = "\x1b[38;2;217;119;87m";
-const GRAY: &str = "\x1b[90m";
+const CORAL_256: &str = "\x1b[38;5;173m";
+const DIM: &str = "\x1b[38;5;245m";
+const TRACK: &str = "\x1b[38;5;240m";
+const BOLD: &str = "\x1b[1m";
 const RESET: &str = "\x1b[0m";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -91,146 +96,141 @@ pub fn clear_now_playing(path: &Path, pid: u32) {
     }
 }
 
-// ── Claude Code status line 渲染（纯函数） ──────────────────────────────
-
-/// 输入状态和终端列宽，输出两行或三行 ANSI 文本。
+/// 渲染 Claude Code 状态栏。宿主没有提供 LINES 时使用单行布局。
 pub fn render_claude_status(np: &NowPlaying, columns: usize) -> String {
-    let columns = columns.max(1);
-    let song = song_line(np);
-    let times = times_text(np.position_secs, np.duration_secs);
-    let status = if np.paused { "⏸" } else { "▶" };
-    let pct = percent(np.position_secs, np.duration_secs);
-    let pct_text = format!("{pct}%");
-
-    // 首行始终是「歌曲 + 状态 + 时间」；两行模式额外在首行追加轨道与百分比
-    let head = format!("{song}  {status} {times}");
-    let lyric = lyric_line(np, columns);
-
-    // 两行模式所需最小宽度：首行 + 2 + 12 格轨道 + 1 + 百分比
-    let fixed = str_width(&head) + 2 + TRACK_MIN_TWO_LINE + 1 + str_width(&pct_text);
-    if fixed <= columns {
-        let track_n =
-            TRACK_MAX.min(columns.saturating_sub(str_width(&head) + 2 + 1 + str_width(&pct_text)));
-        let line1 = format!(
-            "{head}  {} {pct_text}",
-            color_track(render_track(np.position_secs, np.duration_secs, track_n))
-        );
-        format!("{line1}\n{lyric}\n")
+    let lines = std::env::var("LINES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    let coral = if std::env::var_os("NO_COLOR").is_some() {
+        None
     } else {
-        // 三行：首行（必要时截断）/ 轨道+百分比 / 歌词
-        let track_n = TRACK_MAX.min(columns.saturating_sub(1 + str_width(&pct_text)));
-        let line1 = trunc(&head, columns);
-        let line2 = format!(
-            "{} {pct_text}",
-            color_track(render_track(np.position_secs, np.duration_secs, track_n))
-        );
-        format!("{line1}\n{line2}\n{lyric}\n")
-    }
-}
-
-fn song_line(np: &NowPlaying) -> String {
-    let artists = if np.artists.is_empty() {
-        String::new()
-    } else {
-        format!(" — {}", np.artists.join("、"))
+        let colorterm = std::env::var("COLORTERM").unwrap_or_default();
+        let truecolor = colorterm.eq_ignore_ascii_case("truecolor")
+            || colorterm.eq_ignore_ascii_case("24bit")
+            || std::env::var_os("WT_SESSION").is_some();
+        Some(if truecolor { CORAL } else { CORAL_256 })
     };
-    format!("♫ {}{}", np.title, artists)
+    render_status(np, columns, lines, coral)
 }
 
-fn lyric_line(np: &NowPlaying, columns: usize) -> String {
-    let lyric = np
-        .lyric
-        .as_deref()
-        .filter(|s| !s.is_empty())
-        .unwrap_or("暂无歌词");
-    trunc(&format!("♪ {lyric}"), columns.saturating_sub(1))
-}
-
-fn times_text(pos: f64, dur: f64) -> String {
-    let pos_s = safe_fmt_time(pos);
-    let dur_s = if dur.is_finite() && dur > 0.0 {
-        safe_fmt_time(dur)
-    } else {
-        "--:--".to_string()
-    };
-    format!("{pos_s} / {dur_s}")
-}
-
-fn safe_fmt_time(secs: f64) -> String {
-    if !secs.is_finite() || secs < 0.0 {
-        return "--:--".to_string();
-    }
-    crate::models::fmt_hms(secs as u64)
-}
-
-fn percent(pos: f64, dur: f64) -> u64 {
-    if !pos.is_finite() || !dur.is_finite() || dur <= 0.0 {
-        return 0;
-    }
-    ((pos / dur).clamp(0.0, 1.0) * 100.0).round() as u64
-}
-
-/// 轨道长度为 N 时，游标位置为 round(progress × (N-1))。
-fn render_track(pos: f64, dur: f64, n: usize) -> String {
-    if n == 0 {
+fn render_status(np: &NowPlaying, columns: usize, lines: usize, coral: Option<&str>) -> String {
+    let width = columns.saturating_sub(4); // Claude Code 的左右边距
+    if width == 0 {
         return String::new();
     }
-    let progress = if pos.is_finite() && dur.is_finite() && dur > 0.0 {
-        (pos / dur).clamp(0.0, 1.0)
+    let position = if np.position_secs.is_finite() {
+        np.position_secs.max(0.0)
     } else {
         0.0
     };
-    let cursor = ((progress * (n - 1) as f64).round() as usize).min(n - 1);
+    let elapsed = crate::models::fmt_hms(position as u64);
+    if width < elapsed.len() + 2 {
+        // 连状态符和已播时间都放不下时，优先留给时间。
+        return format!("{}\n", trunc(&elapsed, width));
+    }
+
+    let mut title = single_line(&np.title);
+    let mut artists = single_line(&np.artists.join("、"));
+    if title.is_empty() {
+        title = std::mem::take(&mut artists);
+    }
+    let duration = np.duration_secs;
+    let known = duration.is_finite() && duration > 0.0;
+    let mut total = if known {
+        format!(" / {}", crate::models::fmt_hms(duration as u64))
+    } else {
+        String::new()
+    };
+
+    // 状态符加空格 2 格，曲目信息与时间间隔 2 格。先为两个时间预留位置。
+    let label_space = width.saturating_sub(4 + elapsed.len());
+    let mut label_budget = label_space.saturating_sub(total.len());
+    if label_space < total.len() || label_budget < title.width().min(6) {
+        total.clear();
+        label_budget = label_space;
+    }
+
+    let artist_width = if artists.is_empty() {
+        0
+    } else {
+        3 + artists.width()
+    };
+    let track_width = label_budget
+        .saturating_sub(title.width() + artist_width + 2)
+        .min(TRACK_MAX);
+    let artist_budget = label_budget.saturating_sub(title.width() + 3);
+    let title = trunc(&title, label_budget);
+
     let mut out = String::new();
-    for i in 0..n {
-        if i == cursor {
-            out.push('●');
+    // 仅给有内容的段着色；NO_COLOR 连粗体、复位码也不输出。
+    let mut segment = |text: &str, style: &str| {
+        if coral.is_some() && !text.is_empty() && !style.is_empty() {
+            out.push_str(style);
+            out.push_str(text);
+            out.push_str(RESET);
         } else {
-            out.push('━');
+            out.push_str(text);
+        }
+    };
+    let accent = if np.paused { DIM } else { coral.unwrap_or("") };
+    segment(if np.paused { "‖" } else { "♫" }, accent);
+    segment(" ", "");
+    segment(&title, if np.paused { "" } else { BOLD });
+    if !artists.is_empty() && (artist_budget >= 4 || artists.width() <= artist_budget) {
+        segment(&format!(" · {}", trunc(&artists, artist_budget)), DIM);
+    }
+    if known && !title.is_empty() && track_width >= TRACK_MIN {
+        let halves =
+            ((position / duration).clamp(0.0, 1.0) * (2 * track_width) as f64).round() as usize;
+        let mut played = "━".repeat(halves / 2);
+        if halves % 2 == 1 {
+            played.push('╾');
+        }
+        segment("  ", "");
+        segment(&played, accent);
+        segment(&"─".repeat(track_width - halves.div_ceil(2)), TRACK);
+    }
+    if !title.is_empty() {
+        segment("  ", "");
+    }
+    segment(&elapsed, "");
+    segment(&total, DIM);
+    segment("\n", "");
+    if !np.paused && lines >= 24 && width >= 40 {
+        if let Some(lyric) = np
+            .lyric
+            .as_deref()
+            .map(single_line)
+            .filter(|s| !s.is_empty())
+        {
+            segment("╰ ", TRACK);
+            segment(&trunc(&lyric, width - 2), DIM);
+            segment("\n", "");
         }
     }
     out
 }
 
-fn color_track(track: String) -> String {
-    if no_color() {
-        return track;
-    }
-    // 已播放部分 + 游标为珊瑚橘；未播放部分为可见灰色（不用纯黑）
-    let Some(cursor) = track.find('●') else {
-        return format!("{GRAY}{track}{RESET}");
-    };
-    let (filled, rest) = track.split_at(cursor + '●'.len_utf8());
-    format!("{CORAL}{filled}{RESET}{GRAY}{rest}{RESET}")
+fn single_line(text: &str) -> String {
+    text.trim().replace(char::is_control, " ")
 }
 
-fn no_color() -> bool {
-    std::env::var_os("NO_COLOR").is_some()
-}
-
-// ── 宽度工具（复用 unicode-width，不按字符数截断中文） ──────────────────
-
-fn str_width(s: &str) -> usize {
-    UnicodeWidthStr::width(s)
-}
-
-/// 按终端列宽截断，超出补 `…`；不会拆坏 UTF-8 字符。
-fn trunc(s: &str, max: usize) -> String {
+fn trunc(text: &str, max: usize) -> String {
     if max == 0 {
         return String::new();
     }
-    if str_width(s) <= max {
-        return s.to_string();
+    if text.width() <= max {
+        return text.to_owned();
     }
     let mut out = String::new();
-    let mut w = 0;
-    for c in s.chars() {
-        let cw = UnicodeWidthChar::width(c).unwrap_or(0);
-        if w + cw > max.saturating_sub(1) {
+    let mut used = 0;
+    for grapheme in text.graphemes(true) {
+        used += grapheme.width();
+        if used >= max {
             break;
         }
-        out.push(c);
-        w += cw;
+        out.push_str(grapheme);
     }
     out.push('…');
     out
@@ -258,61 +258,19 @@ mod tests {
     }
 
     #[test]
-    fn percent_68_rounds() {
-        assert_eq!(percent(183.0, 269.0), 68);
-        assert_eq!(percent(0.0, 269.0), 0);
-        assert_eq!(percent(269.0, 269.0), 100);
-        assert_eq!(percent(500.0, 269.0), 100);
-        assert_eq!(percent(-1.0, 269.0), 0);
-        assert_eq!(percent(10.0, 0.0), 0);
-        assert_eq!(percent(f64::NAN, 269.0), 0);
-    }
-
-    #[test]
-    fn track_cursor_at_round_position() {
-        // 68% on 28 cells → round(0.68 * 27) = round(18.36) = 18
-        let t = render_track(183.0, 269.0, 28);
-        assert_eq!(t.chars().count(), 28);
-        assert_eq!(t.chars().filter(|&c| c == '●').count(), 1);
-        assert_eq!(t.chars().position(|c| c == '●'), Some(18));
-        // 0% → cursor at 0
-        let t0 = render_track(0.0, 269.0, 12);
-        assert_eq!(t0.chars().position(|c| c == '●'), Some(0));
-        // 100% → cursor at last
-        let t100 = render_track(269.0, 269.0, 12);
-        assert_eq!(t100.chars().position(|c| c == '●'), Some(11));
-        // unknown duration → 0%
-        let t_unk = render_track(10.0, 0.0, 12);
-        assert_eq!(t_unk.chars().position(|c| c == '●'), Some(0));
-        // 0 格 → 空
-        assert_eq!(render_track(10.0, 100.0, 0), "");
-    }
-
-    #[test]
-    fn wide_terminal_two_lines() {
-        let s = render_claude_status(&np(), 120);
-        let lines: Vec<&str> = s.lines().collect();
-        assert_eq!(lines.len(), 2);
-        assert!(lines[0].starts_with("♫ 晴天 — 周杰伦  ▶ 02:14 / 04:29  "));
-        // 134/269 ≈ 49.8% → 50%
-        assert!(lines[0].ends_with(" 50%"), "line was: {}", lines[0]);
-        // 时间后固定两空格，进度条立即开始（没有额外的右对齐空白）
-        let after_times = "02:14 / 04:29  ";
-        let idx = lines[0].find(after_times).unwrap();
-        let after = &lines[0][idx + after_times.len()..];
-        assert!(!after.starts_with(' ')); // 紧接轨道
-                                          // 轨道不超过 28 格（去掉 ANSI 后按显示宽度数）
-        let visible = strip_ansi(lines[0]);
-        let track_start = visible.find("02:14 / 04:29  ").unwrap() + "02:14 / 04:29  ".len();
-        let seg = &visible[track_start..];
-        let before_pct = &seg[..seg.find('%').unwrap()];
-        let track_seg = before_pct.split_whitespace().next().unwrap();
-        assert!(
-            UnicodeWidthStr::width(track_seg) <= TRACK_MAX,
-            "track display width {}",
-            UnicodeWidthStr::width(track_seg)
+    fn compact_layout_matches_approved_design() {
+        let p = np();
+        let wide = strip_ansi(&render_claude_status(&p, 100));
+        assert_eq!(
+            wide.lines().next().unwrap(),
+            format!(
+                "♫ 晴天 · 周杰伦  {}{}  02:14 / 04:29",
+                "━".repeat(12),
+                "─".repeat(12)
+            )
         );
-        assert!(lines[1].starts_with("♪ "));
+        let narrow = strip_ansi(&render_claude_status(&p, 30));
+        assert_eq!(narrow, "♫ 晴天  02:14 / 04:29\n");
     }
 
     fn strip_ansi(s: &str) -> String {
@@ -343,59 +301,82 @@ mod tests {
     }
 
     #[test]
-    fn narrow_terminal_three_lines() {
-        let s = render_claude_status(&np(), 30);
-        let lines: Vec<&str> = s.lines().collect();
-        assert_eq!(lines.len(), 3);
-        assert!(lines[0].starts_with("♫ "));
-        assert!(lines[1].contains('%'));
-        assert!(lines[2].starts_with("♪ "));
-    }
-
-    #[test]
-    fn no_color_strips_ansi() {
-        let has_color = {
-            std::env::remove_var("NO_COLOR");
-            let s = render_claude_status(&np(), 120);
-            s.contains("\x1b[")
-        };
-        let no_color = {
-            std::env::set_var("NO_COLOR", "1");
-            let s = render_claude_status(&np(), 120);
-            s.contains("\x1b[")
-        };
-        std::env::remove_var("NO_COLOR");
-        assert!(has_color);
-        assert!(!no_color);
-    }
-
-    #[test]
-    fn paused_uses_pause_symbol() {
+    fn lyrics_need_width_height_playback_and_text() {
         let mut p = np();
+        for (cols, lines, n) in [(44, 24, 2), (43, 24, 1), (80, 23, 1), (80, 0, 1)] {
+            assert_eq!(render_status(&p, cols, lines, None).lines().count(), n);
+        }
+        assert!(render_status(&p, 80, 24, None)
+            .lines()
+            .nth(1)
+            .unwrap()
+            .starts_with("╰ 从前"));
+        p.lyric = Some("  ".into());
+        assert_eq!(render_status(&p, 100, 40, None).lines().count(), 1);
+        p.lyric = Some("歌词".into());
         p.paused = true;
-        let s = render_claude_status(&p, 120);
-        assert!(s.contains("⏸"));
-        let p2 = np();
-        assert!(render_claude_status(&p2, 120).contains("▶"));
+        let paused = render_status(&p, 100, 40, Some(CORAL));
+        assert_eq!(paused.lines().count(), 1);
+        assert!(strip_ansi(&paused).starts_with("‖ "));
+        assert!(!paused.contains(CORAL) && !paused.contains(BOLD));
     }
 
     #[test]
-    fn unknown_duration_does_not_panic() {
+    fn narrowing_the_window_releases_segments_in_design_order() {
         let mut p = np();
-        p.duration_secs = 0.0;
+        p.title = "晚风经过便利店".into();
+        p.artists = vec!["林屿".into(), "慢车乐队".into()];
+        for (cols, expected) in [
+            (
+                64,
+                "♫ 晚风经过便利店 · 林屿、慢车乐队  ━━━━━─────  02:14 / 04:29",
+            ),
+            (56, "♫ 晚风经过便利店 · 林屿、慢车乐队  02:14 / 04:29"),
+            (48, "♫ 晚风经过便利店 · 林屿、慢…  02:14 / 04:29"),
+            (40, "♫ 晚风经过便利店  02:14 / 04:29"),
+            (34, "♫ 晚风经过便利…  02:14 / 04:29"),
+            (26, "♫ 晚风经过便利…  02:14"),
+        ] {
+            assert_eq!(render_status(&p, cols, 16, None).trim_end(), expected);
+        }
+    }
+
+    #[test]
+    fn half_cells_and_unknown_durations() {
+        let mut p = np();
+        p.position_secs = 0.5;
+        p.duration_secs = 24.0;
+        assert!(render_status(&p, 100, 0, None).contains(&format!("╾{}", "─".repeat(23))));
+        p.position_secs = 27.0;
+        assert!(render_status(&p, 100, 0, None).contains(&"━".repeat(24)));
+        for invalid in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            p.duration_secs = invalid;
+            assert_eq!(render_status(&p, 100, 0, None), "♫ 晴天 · 周杰伦  00:27\n");
+        }
         p.position_secs = f64::NAN;
-        let s = render_claude_status(&p, 40);
-        assert!(s.contains("--:--"));
-        assert!(s.contains("0%"));
+        assert!(render_status(&p, 100, 0, None).ends_with("00:00\n"));
     }
 
     #[test]
-    fn cjk_truncation_keeps_utf8_and_ellipsis() {
+    fn narrow_cells_and_plain_text_match_colored_layout() {
         let mut p = np();
-        p.title = "周杰伦的一首非常非常长的歌名".into();
-        let s = render_claude_status(&p, 10);
-        assert!(std::str::from_utf8(s.as_bytes()).is_ok());
-        assert!(s.contains('…'));
+        p.title = "晚风经过便利店👩‍💻（现场版）".into();
+        p.artists = vec!["林屿".into(), "慢车乐队".into()];
+        p.lyric = Some("这行有换行\r\n和制表符\t".into());
+        for cols in 0usize..=160 {
+            let plain = render_status(&p, cols, 30, None);
+            assert!(plain
+                .lines()
+                .all(|line| line.width() <= cols.saturating_sub(4)));
+            assert!(!plain.contains('\x1b'));
+            if cols >= 11 {
+                assert!(plain.contains("02:14"));
+            }
+            for color in [CORAL, CORAL_256] {
+                assert_eq!(strip_ansi(&render_status(&p, cols, 30, Some(color))), plain);
+            }
+        }
+        assert_eq!(trunc("程👩‍💻序员", 5), "程👩‍💻…");
     }
 
     #[test]

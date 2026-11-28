@@ -203,7 +203,7 @@ pub enum Commands {
         /// 输出 JSON（机器可读）
         #[arg(long)]
         json: bool,
-        /// 输出 Claude Code status line（读取 COLUMNS，两行/三行自适应）
+        /// 输出 Claude Code 音乐状态栏（按 COLUMNS 与 LINES 排布，空间充足时附歌词）
         #[arg(long, conflicts_with = "watch")]
         claude: bool,
         /// 持续输出逐行 JSON（每行一个 NowPlaying 或 null；内容不变不重复输出），供扩展消费

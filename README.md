@@ -165,6 +165,8 @@ mixly status --claude    # 渲染 Claude Code status line
 mixly statusline install # 单独安装 / 修复状态栏
 ```
 
+音乐行用 `♫` 表示播放、`‖` 表示暂停。窗口变窄时先收起进度条，再缩短歌手和歌名，优先保留已播时间。窗口至少 44 列、24 行且正在播放时，当前歌词可显示在第二行。未知时长只显示已播时间，`NO_COLOR` 下可用粗细线辨认进度。
+
 ### 控制与 JSON 输出
 
 同一时间只有一个播放会话（CLI `play` 或 `mixly tui`），再启动会直接报错而不打断当前播放；正在播放时用 `control` 控制它：

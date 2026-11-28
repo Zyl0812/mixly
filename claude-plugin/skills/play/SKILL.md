@@ -17,7 +17,7 @@ allowed-tools:
 ## 状态栏
 
 - 播放会话（CLI 或 TUI）定期 写入 `%APPDATA%\mixly\config\now-playing.json`，暂停时也持续刷新；
-- Claude Code 每秒执行一次 `mixly status --claude` 读取并渲染（宽终端两行、窄终端三行，支持 `NO_COLOR`）；
+- Claude Code 每秒运行一次 `mixly status --claude`。播放信息占一行，窗口至少 44 列、24 行且正在播放、有当前歌词时再显示歌词行。支持 `NO_COLOR`。
 - 状态栏刷新完全本地执行，不消耗模型 token；播放器退出后 3 秒内状态自动消失。
 
 ## 播放规则（与 mixly skill 一致）

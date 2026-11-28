@@ -1,0 +1,456 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mixly 状态栏设计稿</title>
+<style>
+:root{
+  --bg:#f3eee6; --ink:#1f1b16; --muted:#6b6258; --line:#d9d0c3; --card:#fbf8f3; --accent:#b9532f; --chip:#ebe4d9;
+  --mono:"Cascadia Mono","Cascadia Code",Consolas,"SF Mono",Menlo,"DejaVu Sans Mono","Noto Sans Mono CJK SC",monospace;
+  --sans:"Microsoft YaHei UI","PingFang SC","Noto Sans CJK SC",system-ui,sans-serif;
+}
+@media (prefers-color-scheme:dark){
+  :root{--bg:#171412; --ink:#ece6dd; --muted:#a39a8e; --line:#352e27; --card:#1f1b18; --accent:#e08a6c; --chip:#2a2520;}
+}
+*{box-sizing:border-box}
+html{-webkit-text-size-adjust:100%}
+body{margin:0;background:var(--bg);color:var(--ink);font-family:var(--sans);font-size:15px;line-height:1.7}
+main{max-width:728px;margin:0 auto;padding:16px 16px 48px}
+.eyebrow{font-family:var(--mono);font-size:12.5px;color:var(--accent);letter-spacing:.02em}
+h1{font-size:20px;line-height:1.3;margin:0 0 2px;text-wrap:balance}
+h1 .eyebrow{font-weight:400;margin-left:8px}
+.lede{color:var(--muted);margin:0 0 12px;font-size:14px}
+h2{font-size:18px;margin:40px 0 4px;text-wrap:balance}
+h2+p{margin-top:0;color:var(--muted);max-width:44em}
+code,.mono{font-family:var(--mono);font-size:.92em}
+p code,li code,td code{background:var(--chip);padding:.08em .35em;border-radius:4px}
+
+/* ── 终端 ── */
+.term{--t-bg:#0c0c0c;--t-fg:#cccccc;--t-245:#8a8a8a;--t-240:#585858;--t-coral:#d97757;--t-rule:#4a4a4a;
+  --t-cy:#3a96dd;--t-mg:#c678dd;--t-yl:#c19c00;--t-bl:#5c8fff;--t-gn:#16a34a;
+  background:var(--t-bg);color:var(--t-fg);border-radius:10px;border:1px solid #00000040;overflow:hidden;font-family:var(--mono);font-size:var(--fs,13.5px)}
+.term[data-theme=light]{--t-bg:#fbfaf8;--t-fg:#2b2b2b;--t-rule:#c4c4c4;--t-cy:#0f7ea8;--t-mg:#8b2fa8;--t-yl:#8f6f00;--t-bl:#2f5fd0;--t-gn:#177a3c;border-color:var(--line)}
+.term-bar{font-size:11.5px;padding:6px 12px;color:var(--t-245);border-bottom:1px solid var(--t-rule);display:flex;justify-content:space-between;gap:12px;white-space:nowrap}
+.scroll{overflow-x:auto}
+.screen{padding:8px 0;width:max-content;min-width:100%}
+.row{display:block;height:1.45em;line-height:1.45em;white-space:pre;overflow:hidden}
+.row i{font-style:normal;display:inline-block;text-align:center;vertical-align:top}
+.w1{width:1ch}.w2{width:2ch}.w0{width:0}
+.r-mark,.r-fill{color:var(--t-coral)}
+.r-title{font-weight:700}
+.r-dim{color:var(--t-245)}
+.r-track,.r-rule{color:var(--t-240)}
+.r-gn{color:var(--t-gn)}
+.r-cur{background:var(--t-fg);color:var(--t-bg)}
+.nocolor .st span{color:inherit!important;font-weight:400!important}
+.st-music{background:color-mix(in srgb,var(--t-coral) 0%,transparent)}
+
+/* ── 舞台与控件 ── */
+.stage{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:16px}
+@media (max-width:600px){.stage{padding:10px;margin:0 -6px}}
+.presets{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:12px}
+button.chip{font:inherit;font-size:13px;border:1px solid var(--line);background:transparent;color:var(--ink);padding:5px 11px;border-radius:999px;cursor:pointer}
+button.chip:hover{border-color:var(--accent)}
+button.chip[aria-pressed=true]{background:var(--ink);color:var(--bg);border-color:var(--ink)}
+button:focus-visible,input:focus-visible,select:focus-visible,label.seg:focus-within{outline:2px solid var(--accent);outline-offset:2px}
+.caption{font-size:13px;color:var(--muted);margin:10px 2px 0;min-height:1.7em}
+.caption b{color:var(--ink);font-weight:600}
+.controls{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:12px 24px;margin-top:14px;padding-top:14px;border-top:1px solid var(--line)}
+.ctl{display:flex;flex-direction:column;gap:4px;font-size:13px}
+.ctl>span{color:var(--muted);display:flex;justify-content:space-between}
+.ctl output{font-family:var(--mono);color:var(--ink)}
+input[type=range]{width:100%;accent-color:var(--accent);margin:0;height:24px}
+select{font:inherit;font-size:13px;padding:5px 8px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--ink);width:100%}
+.segs{display:flex;border:1px solid var(--line);border-radius:8px;overflow:hidden}
+label.seg{flex:1;text-align:center;padding:4px 6px;cursor:pointer;font-size:13px;position:relative}
+label.seg+label.seg{border-left:1px solid var(--line)}
+label.seg input{position:absolute;opacity:0;inset:0;cursor:pointer;margin:0}
+label.seg:has(input:checked){background:var(--ink);color:var(--bg)}
+.checks{display:flex;flex-wrap:wrap;gap:4px 16px;align-items:center}
+.checks label{display:flex;gap:6px;align-items:center;cursor:pointer;min-height:28px}
+.checks input{accent-color:var(--accent);width:16px;height:16px;margin:0}
+
+.readout{margin-top:14px;padding-top:14px;border-top:1px solid var(--line)}
+.budget{display:flex;flex-wrap:wrap;gap:6px;align-items:center;font-size:12.5px;font-family:var(--mono)}
+.part{background:var(--chip);border-radius:6px;padding:2px 8px;white-space:nowrap}
+.part b{font-weight:600;color:var(--accent)}
+.sum{color:var(--muted)}
+pre.ansi{margin:10px 0 0;background:var(--chip);border-radius:8px;padding:10px 12px;font-family:var(--mono);font-size:12px;line-height:1.6;overflow-x:auto;white-space:pre}
+pre.ansi .esc{color:var(--muted)}
+
+/* ── 规则卡 ── */
+.rules{display:grid;grid-template-columns:repeat(auto-fit,minmax(250px,1fr));gap:14px;margin-top:18px}
+.rule{border-top:2px solid var(--ink);padding-top:10px}
+.rule h3{margin:0 0 4px;font-size:16px}
+.rule p{margin:0;color:var(--muted);font-size:14px}
+.rule .mono{color:var(--ink)}
+
+/* ── 阶梯与状态一览 ── */
+.ladder,.gallery{display:grid;gap:10px;margin-top:16px}
+.item{min-width:0}
+.item .cap{font-size:13px;display:flex;flex-wrap:wrap;gap:2px 10px;justify-content:space-between;margin-bottom:4px}
+.item .cap span{color:var(--muted)}
+.item .term{font-size:12px;border-radius:8px}
+.item .screen{padding:7px 0}
+
+/* ── 表格 ── */
+.tbl{overflow-x:auto;margin-top:14px;border:1px solid var(--line);border-radius:10px;background:var(--card)}
+table{border-collapse:collapse;width:100%;font-size:13.5px;min-width:520px}
+th,td{text-align:left;padding:8px 12px;border-bottom:1px solid var(--line);vertical-align:top}
+tr:last-child td{border-bottom:0}
+th{font-weight:600;color:var(--muted);font-size:12.5px;white-space:nowrap}
+td.num{font-family:var(--mono);white-space:nowrap}
+.sw{display:inline-block;width:.9em;height:.9em;border-radius:3px;vertical-align:-.08em;margin-right:6px;border:1px solid #0002}
+ol.notes,ul.notes{padding-left:1.3em;max-width:46em}
+ol.notes li,ul.notes li{margin:6px 0}
+footer{margin-top:56px;color:var(--muted);font-size:13px;border-top:1px solid var(--line);padding-top:14px}
+</style>
+</head>
+<body>
+<main>
+  <h1>一行唱针<span class="eyebrow">mixly status --claude</span></h1>
+  <p class="lede">Mixly 在 Claude Code 底部的音乐状态栏：平时一行，够高才加歌词行；橘色只在出声时出现；时间留到最后。</p>
+
+  <section class="stage" aria-label="可交互预览">
+    <div class="presets" id="presets" role="group" aria-label="预设场景"></div>
+    <div class="term" id="term" data-theme="dark">
+      <div class="term-bar"><span>claude — F:\own\mixly</span><span id="termSize"></span></div>
+      <div class="scroll"><div class="screen" id="screen" aria-live="off"></div></div>
+    </div>
+    <p class="caption" id="caption"></p>
+
+    <div class="controls">
+      <label class="ctl"><span>COLUMNS（终端列宽）<output id="colsOut"></output></span>
+        <input type="range" id="cols" min="24" max="160" step="1"></label>
+      <label class="ctl"><span>LINES（终端行高）<output id="linesOut"></output></span>
+        <input type="range" id="lines" min="10" max="40" step="1"></label>
+      <div class="ctl"><span>播放状态</span>
+        <div class="segs" role="radiogroup" aria-label="播放状态">
+          <label class="seg"><input type="radio" name="play" value="playing">播放</label>
+          <label class="seg"><input type="radio" name="play" value="paused">暂停</label>
+          <label class="seg"><input type="radio" name="play" value="idle">未播放</label>
+        </div></div>
+      <label class="ctl"><span>曲目</span>
+        <select id="song"></select></label>
+      <div class="ctl"><span>终端主题</span>
+        <div class="segs" role="radiogroup" aria-label="终端主题">
+          <label class="seg"><input type="radio" name="theme" value="dark">深色</label>
+          <label class="seg"><input type="radio" name="theme" value="light">浅色</label>
+        </div></div>
+      <div class="ctl"><span>开关</span>
+        <div class="checks">
+          <label><input type="checkbox" id="lyric">有歌词</label>
+          <label><input type="checkbox" id="color">彩色（关 = NO_COLOR）</label>
+          <label><input type="checkbox" id="tick">每秒走动</label>
+        </div></div>
+    </div>
+
+    <div class="readout">
+      <div class="budget" id="budget"></div>
+      <pre class="ansi" id="ansi" aria-label="这一帧实际输出的 ANSI 文本"></pre>
+    </div>
+  </section>
+
+  <div class="rules">
+    <div class="rule"><h3>一行为本，歌词是加行</h3>
+      <p>音乐只占一行。歌词要同时满足三件事才多出第二行：正在播放、有歌词、窗口够高够宽（<span class="mono">LINES ≥ 24</span> 且可用宽 <span class="mono">≥ 40</span>）。暂停、矮窗、无歌词都收回一行，不写“暂无歌词”。</p></div>
+    <div class="rule"><h3>珊瑚橘只在出声时出现</h3>
+      <p>播放时状态符和已播进度是珊瑚橘、歌名加粗；一暂停，橘色全部退成灰，歌名回到常规字重。余光扫一眼颜色就知道有没有在响。</p></div>
+    <div class="rule"><h3>进度靠粗细，不靠颜色</h3>
+      <p>已播用粗线 <span class="mono">━</span>，未播用细线 <span class="mono">─</span>，交界用 <span class="mono">╾</span> 表示半格。<span class="mono">NO_COLOR</span> 下进度照样读得出，同样格数的精度是旧版圆点游标的两倍。</p></div>
+  </div>
+
+  <h2>信息优先级：变窄时谁先让位</h2>
+  <p>同一首歌从 120 列一路压到 26 列。让位顺序是：进度条 → 歌手 → 歌名尾部 → 总时长。进度条最先走，因为它和时间重复；这里展示的各档宽度均保留已播时间。</p>
+  <div class="ladder" id="ladder"></div>
+
+  <h2>状态一览</h2>
+  <p>每块最上面的横线是 Claude Code 输入框的下边线，线以下就是 Mixly 的全部输出。</p>
+  <div class="gallery" id="gallery"></div>
+
+  <h2>字符格预算</h2>
+  <p>可用宽 <code>W = COLUMNS − 4</code>（宿主要求左右共留 4 列）。所有宽度按显示格计算：中文、全角标点每字 2 格，<code>…</code> <code>·</code> 和线条字符各 1 格。</p>
+  <div class="tbl"><table>
+    <tr><th>段</th><th>格数</th><th>规则</th></tr>
+    <tr><td>状态符 + 空格</td><td class="num">2</td><td><code>♫</code> 播放，<code>‖</code> 暂停</td></tr>
+    <tr><td>歌名</td><td class="num">实际宽</td><td>最后才截断，截断时以 <code>…</code> 结尾，至少给 6 格</td></tr>
+    <tr><td><code> · </code> + 歌手</td><td class="num">3 + 实际宽</td><td>多位歌手用 <code>、</code> 连接；截断后不足 4 格就整段让出</td></tr>
+    <tr><td>间隔</td><td class="num">2</td><td>进度条前后各一处；没有进度条时只剩一处</td></tr>
+    <tr><td>进度条</td><td class="num">8 – 24</td><td>紧跟文字，不右对齐；放不下 8 格就整段让出；未知时长不画</td></tr>
+    <tr><td>时间</td><td class="num">13</td><td><code>02:14 / 04:29</code>；超过 1 小时为 <code>1:02:14</code>；未知时长只写已播 5 格；极窄时退成只写已播</td></tr>
+    <tr><td>歌词行</td><td class="num">2 + 歌词</td><td><code>╰ </code> 起头，整行截到 W 以内</td></tr>
+  </table></div>
+
+  <h2>配色与无色</h2>
+  <p>歌名和已播时间不写颜色码，直接用终端默认前景色，深色、浅色主题都成立（上面可切换主题验证）。</p>
+  <div class="tbl"><table>
+    <tr><th>角色</th><th>SGR</th><th>256 色回退</th><th>NO_COLOR 时靠什么区分</th></tr>
+    <tr><td><span class="sw" style="background:#d97757"></span>状态符、已播进度（播放中）</td><td class="num">38;2;217;119;87</td><td class="num">38;5;173</td><td><code>♫</code> 字符；粗线 <code>━</code></td></tr>
+    <tr><td>歌名（播放中）</td><td class="num">1（粗体）</td><td class="num">同左</td><td>位置在最前</td></tr>
+    <tr><td>歌名（暂停）、已播时间</td><td class="num">无</td><td class="num">无</td><td>—</td></tr>
+    <tr><td><span class="sw" style="background:#8a8a8a"></span>歌手、分隔点、总时长、歌词、暂停时的状态符与已播进度</td><td class="num">38;5;245</td><td class="num">同左</td><td><code>‖</code> 字符；<code> · </code> 与 <code> / </code> 分隔</td></tr>
+    <tr><td><span class="sw" style="background:#585858"></span>未播进度、歌词行的 <code>╰</code></td><td class="num">38;5;240</td><td class="num">同左</td><td>细线 <code>─</code></td></tr>
+  </table></div>
+  <ul class="notes">
+    <li><code>NO_COLOR</code> 存在时一个转义码都不输出，布局和字符完全不变。播放/暂停靠 <code>♫</code> / <code>‖</code>，进度靠线条粗细，所以无色不是降级版。</li>
+    <li>次要文字用固定的 245 号灰而不是旧版的 <code>90</code>：<code>90</code> 在不少配色方案里接近背景色，会看不见。</li>
+  </ul>
+
+  <h2>落到 status.rs 时要改的地方</h2>
+  <ol class="notes">
+    <li>输出从“两行或三行”改为“一行，条件满足时两行”；无歌词不再输出 <code>♪ 暂无歌词</code>。</li>
+    <li>宽度预算用 <code>COLUMNS − 4</code>，并读取 <code>LINES</code> 决定是否出歌词行；<code>LINES</code> 读不到时按矮窗处理，只出一行。</li>
+    <li>轨道从 <code>━●━</code> 改为 <code>━╾─</code>，半格数为 <code>round(进度 × 2N)</code>；去掉百分比，它和时间重复。</li>
+    <li>暂停符从 <code>⏸</code> 改为 <code>‖</code>。<code>⏸</code> 属于 emoji 字符，Cascadia Mono 里没有这个字形，Windows Terminal 很可能回退成彩色 emoji 并占两格，把后面的列挤歪。</li>
+    <li>歌名与歌手之间的 <code> — </code> 改为 <code> · </code>，破折号在中文字体回退下宽度不稳定。</li>
+    <li>时长未知（<code>duration ≤ 0</code> 或非有限数）时不画进度条、不写 <code>/ --:--</code>，只写已播时间。</li>
+    <li>未播放或快照过期：仍然输出空，音乐行整体消失。</li>
+    <li>下面的终端是真实等宽文本，每一帧都由页面里 <code>&lt;script id="core"&gt;</code> 的同一个纯函数算出，可以逐行翻译成 Rust。</li>
+  </ol>
+
+  <footer>本稿只设计 Mixly 自己的输出，不依赖网络与外部字体。终端里每个非 ASCII 字符都被固定在 1 或 2 个字符格内，所以即使浏览器字体回退，列对齐也和真实终端一致；线条字符的衔接观感以实机为准。</footer>
+</main>
+
+<script id="core">
+/* 纯排版逻辑：不碰 DOM，可原样翻译成 Rust。 */
+const Core = (() => {
+  const MARK = 2, GAP = 2, BAR_MIN = 8, BAR_MAX = 24, ART_MIN = 4, TITLE_MIN = 6;
+  const LYRIC_MIN_LINES = 24, LYRIC_MIN_W = 40, MARGIN = 4;
+
+  function cw(cp) {
+    if (cp === 0 || (cp >= 0x300 && cp <= 0x36f) || cp === 0x200b || (cp >= 0xfe00 && cp <= 0xfe0f)) return 0;
+    if ((cp >= 0x1100 && cp <= 0x115f) || (cp >= 0x2e80 && cp <= 0xa4cf) || (cp >= 0xac00 && cp <= 0xd7a3) ||
+        (cp >= 0xf900 && cp <= 0xfaff) || (cp >= 0xfe30 && cp <= 0xfe4f) || (cp >= 0xff00 && cp <= 0xff60) ||
+        (cp >= 0xffe0 && cp <= 0xffe6) || (cp >= 0x1f300 && cp <= 0x1faff) || (cp >= 0x20000 && cp <= 0x3fffd)) return 2;
+    return 1;
+  }
+  function sw(s) { let n = 0; for (const ch of s) n += cw(ch.codePointAt(0)); return n; }
+  function trunc(s, max) {
+    if (max <= 0) return '';
+    if (sw(s) <= max) return s;
+    let out = '', w = 0;
+    for (const ch of s) { const c = cw(ch.codePointAt(0)); if (w + c > max - 1) break; out += ch; w += c; }
+    return out + '…';
+  }
+  const p2 = n => String(n).padStart(2, '0');
+  function fmt(secs) {
+    const s = Math.floor(secs), h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60);
+    return h ? `${h}:${p2(m)}:${p2(s % 60)}` : `${p2(m)}:${p2(s % 60)}`;
+  }
+  /** 半格精度轨道：返回 [已播, 未播]。 */
+  function bar(progress, n) {
+    const h = Math.round(Math.min(1, Math.max(0, progress)) * 2 * n);
+    const full = h >> 1, half = h & 1;
+    return ['━'.repeat(full) + (half ? '╾' : ''), '─'.repeat(n - full - half)];
+  }
+  function truncSegs(segs, max) {
+    const out = []; let w = 0;
+    const total = segs.reduce((a, s) => a + sw(s.t), 0);
+    if (total <= max) return segs;
+    for (const s of segs) {
+      const left = max - w;
+      if (sw(s.t) <= left && s !== segs[segs.length - 1]) { out.push(s); w += sw(s.t); continue; }
+      const t = trunc(s.t + ' ', left); if (t) out.push({ t, r: s.r }); break;
+    }
+    return out;
+  }
+
+  /** np: {title, artists[], pos, dur, paused, lyric} 或 null（未播放）。 */
+  function render(np, cols, lines) {
+    const W = Math.max(0, cols - MARGIN);
+    if (!np) return { rows: [], W, tier: 'idle', parts: [], barN: 0 };
+    const hasDur = Number.isFinite(np.dur) && np.dur > 0;
+    const pos = Number.isFinite(np.pos) && np.pos >= 0 ? np.pos : 0;
+    const e = fmt(pos), total = hasDur ? ' / ' + fmt(np.dur) : '';
+    const artistAll = (np.artists || []).join('、');
+    const full = artistAll ? np.title + ' · ' + artistAll : np.title;
+    const budget = W - MARK - GAP - sw(e + total);
+    let title = np.title, art = artistAll, barN = 0, tier, showTotal = true;
+
+    if (hasDur && sw(full) + GAP + BAR_MIN <= budget) { barN = Math.min(BAR_MAX, budget - sw(full) - GAP); tier = 'full'; }
+    else if (sw(full) <= budget) tier = 'nobar';
+    else if (artistAll && budget - sw(title) - 3 >= ART_MIN) { art = trunc(artistAll, budget - sw(title) - 3); tier = 'artist'; }
+    else if (sw(title) <= budget) { art = ''; tier = 'title'; }
+    else if (budget >= TITLE_MIN) { art = ''; title = trunc(title, budget); tier = 'trunc'; }
+    else { art = ''; showTotal = false; const b2 = W - MARK - GAP - sw(e); title = b2 >= 2 ? trunc(title, b2) : ''; tier = 'min'; }
+
+    const on = !np.paused;
+    const segs = [{ t: on ? '♫' : '‖', r: on ? 'mark' : 'dim' }, { t: ' ', r: 'plain' }];
+    const parts = [{ label: '状态符', w: MARK }];
+    if (title) { segs.push({ t: title, r: on ? 'title' : 'plain' }); parts.push({ label: '歌名', w: sw(title) }); }
+    if (title && art) { segs.push({ t: ' · ' + art, r: 'dim' }); parts.push({ label: '歌手', w: 3 + sw(art) }); }
+    if (barN) {
+      const [f, r] = bar(pos / np.dur, barN);
+      segs.push({ t: '  ', r: 'plain' });
+      if (f) segs.push({ t: f, r: on ? 'fill' : 'dim' });
+      if (r) segs.push({ t: r, r: 'track' });
+      parts.push({ label: '间隔', w: GAP }, { label: '进度条', w: barN });
+    }
+    if (title) { segs.push({ t: '  ', r: 'plain' }); parts.push({ label: '间隔', w: GAP }); }
+    segs.push({ t: e, r: 'plain' });
+    if (showTotal && total) segs.push({ t: total, r: 'dim' });
+    parts.push({ label: '时间', w: sw(e) + (showTotal ? sw(total) : 0) });
+
+    const rows = [truncSegs(segs, W)];
+    const lyric = (np.lyric || '').trim();
+    if (lyric && on && lines >= LYRIC_MIN_LINES && W >= LYRIC_MIN_W)
+      rows.push([{ t: '╰ ', r: 'track' }, { t: trunc(lyric, W - 2), r: 'dim' }]);
+    return { rows, W, tier, parts, barN };
+  }
+
+  const SGR = { mark: '38;2;217;119;87', fill: '38;2;217;119;87', title: '1', dim: '38;5;245', track: '38;5;240' };
+  /** 宿主拿到的最终文本；color=false 即 NO_COLOR。 */
+  function toAnsi(rows, color) {
+    return rows.map(segs => segs.map(s => color && SGR[s.r] ? `\x1b[${SGR[s.r]}m${s.t}\x1b[0m` : s.t).join('')).join('\n') + (rows.length ? '\n' : '');
+  }
+  const rowWidth = segs => segs.reduce((a, s) => a + sw(s.t), 0);
+  return { cw, sw, trunc, fmt, bar, render, toAnsi, truncSegs, rowWidth, SGR, LYRIC_MIN_LINES, LYRIC_MIN_W };
+})();
+</script>
+
+<script>
+(() => {
+  const $ = id => document.getElementById(id);
+  const SONGS = {
+    a: { name: '晚风经过便利店 — 林屿、慢车乐队', title: '晚风经过便利店', artists: ['林屿', '慢车乐队'], dur: 269,
+      lyrics: ['晚风经过便利店的灯', '你把零钱数了两遍', '冰柜的嗡鸣像一首慢歌', '我们谁也没有说再见', '街角的猫替我回了头', '末班车开走了整个夏天'] },
+    long: { name: '中文长歌名（两位歌手）', title: '我在凌晨三点的编译日志里听见了海浪的声音（Live 版）', artists: ['陈默', '白噪音乐队'], dur: 412,
+      lyrics: ['屏幕的光是今晚唯一的月亮', '一行一行，潮水漫过了报错', '我把没写完的函数留给了天亮', '海浪说，不必每一次都通过'] },
+    en: { name: 'Paper Lanterns — The Quiet Hours', title: 'Paper Lanterns', artists: ['The Quiet Hours'], dur: 201,
+      lyrics: ['We hung our wishes on a wire', 'and let the evening read them out', 'one by one the lights went higher', 'till nothing was left to doubt'] },
+    live: { name: '未知时长（录音）', title: '深夜录音', artists: ['mixly radio'], dur: 0,
+      lyrics: ['留一盏灯，听夜里的雨'] },
+  };
+  const PRESETS = [
+    { label: '宽高 · 播放', note: '窗口够宽够高，正在播放且有歌词：两行。', s: {} },
+    { label: '矮窗', note: 'LINES 低于 24：歌词让出，只占一行，把行数还给对话。', s: { lines: 16 } },
+    { label: '窄窗', note: '56 列：进度条先让位，歌名、歌手、时间完整。', s: { cols: 56 } },
+    { label: '极窄', note: '34 列：歌手让出，歌名截断，时间仍然完整。', s: { cols: 34 } },
+    { label: '暂停', note: '橘色全部退灰，歌词行收回；进度靠粗细仍然可读。', s: { play: 'paused' } },
+    { label: '未播放', note: '没有任何输出，音乐行整体消失，输入框下方不留空行。', s: { play: 'idle' } },
+    { label: '中文长歌名', note: '80 列：歌名完整优先，歌手截断，进度条让出。', s: { cols: 80, song: 'long' } },
+    { label: '无歌词', note: '没有歌词就不占第二行，也不写“暂无歌词”。', s: { lyric: false } },
+    { label: '未知时长', note: '不画进度条，不写总时长，只有已播时间在走。', s: { song: 'live' } },
+    { label: 'NO_COLOR', note: '零转义码。♫ / ‖ 表状态，粗细线表进度。', s: { color: false } },
+  ];
+  const BASE = { cols: 100, lines: 30, play: 'playing', song: 'a', lyric: true, color: true, theme: 'dark', tick: true, pos: 134 };
+  const TIER = { full: n => `完整（进度条 ${n} 格）`, nobar: () => '进度条已让出', artist: () => '歌手已截断', title: () => '歌手已让出',
+    trunc: () => '歌名已截断', min: () => '只留已播时间', idle: () => '未播放，无输出' };
+  let S = { ...BASE }, active = 0;
+
+  const esc = s => s.replace(/[&<>]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
+  /** 非 ASCII 字符各自钉在 1/2 格内，保证列对齐与真实终端一致。 */
+  function cells(text) {
+    let out = '', run = '';
+    for (const ch of text) {
+      const cp = ch.codePointAt(0);
+      if (cp >= 0x20 && cp < 0x7f) { run += ch; continue; }
+      out += esc(run) + `<i class="w${Core.cw(cp)}">${esc(ch)}</i>`; run = '';
+    }
+    return out + esc(run);
+  }
+  const rowHtml = (segs, cls = '') => `<span class="row ${cls}">${segs.map(s => `<span class="r-${s.r}">${cells(s.t)}</span>`).join('') || ' '}</span>`;
+  const pad2 = segs => [{ t: '  ', r: 'plain' }, ...segs];
+
+  function nowPlaying(s) {
+    if (s.play === 'idle') return null;
+    const song = SONGS[s.song], pos = song.dur > 0 ? Math.min(s.pos, song.dur) : s.pos;
+    const lyric = s.lyric ? song.lyrics[Math.floor(pos / 7) % song.lyrics.length] : null;
+    return { title: song.title, artists: song.artists, pos, dur: song.dur, paused: s.play === 'paused', lyric };
+  }
+  function screenRows(s, out) {
+    const rule = [{ t: '─'.repeat(s.cols), r: 'rule' }];
+    const status = out.rows.map(r => ({ segs: pad2(r), cls: 'st' }));
+    const free = Math.max(0, s.lines - 3 - status.length);
+    return { free, rows: [{ segs: rule, cls: '' },
+      { segs: [{ t: '❯ ', r: 'plain' }, { t: ' ', r: 'cur' }], cls: '' }, { segs: rule, cls: '' }, ...status] };
+  }
+
+  function ansiHtml(text) {
+    if (!text) return '<span class="esc">（空输出：没有任何字节，宿主不显示音乐行）</span>';
+    return esc(text).replace(/\x1b\[([0-9;]*)m/g, '<span class="esc">\\x1b[$1m</span>').replace(/\n/g, '<span class="esc">\\n</span>\n');
+  }
+
+  let ratio = 0.6;
+  function measure() {
+    const p = document.createElement('span');
+    p.style.cssText = 'position:absolute;visibility:hidden;white-space:pre;font:100px ' + getComputedStyle($('term')).fontFamily;
+    p.textContent = '0'.repeat(20); document.body.appendChild(p);
+    ratio = p.getBoundingClientRect().width / 2000 || 0.6; p.remove();
+  }
+  function fit() {
+    const avail = $('term').clientWidth - 2;
+    const fs = Math.max(10.5, Math.min(14, Math.floor((avail / (S.cols * ratio)) * 10) / 10));
+    $('term').style.setProperty('--fs', fs + 'px');
+  }
+
+  function draw() {
+    const out = Core.render(nowPlaying(S), S.cols, S.lines);
+    const scr = screenRows(S, out);
+    $('term').dataset.theme = S.theme;
+    $('term').classList.toggle('nocolor', !S.color);
+    $('screen').style.width = `calc(${S.cols}ch)`;
+    $('screen').innerHTML = scr.rows.map(r => rowHtml(r.segs, r.cls)).join('');
+    $('termSize').textContent = `${S.cols} × ${S.lines}`;
+    fit();
+
+    const used = out.rows.length ? Core.rowWidth(out.rows[0]) : 0;
+    $('caption').innerHTML = `<b>${active >= 0 ? esc(PRESETS[active].label) + '：' : ''}</b>${active >= 0 ? esc(PRESETS[active].note) : '自定义组合。'} 音乐占 <b>${out.rows.length}</b> 行，对话区剩 <b>${scr.free}</b> 行。${$('screen').scrollWidth > $('screen').parentElement.clientWidth + 1 ? ' 终端比页面宽，可横向滑动看整行。' : ''}`;
+    $('budget').innerHTML = out.parts.map(p => `<span class="part">${p.label} <b>${p.w}</b></span>`).join('') +
+      `<span class="sum">${out.rows.length ? `= ${used} 格 / 可用 ${out.W} 格（${S.cols} − 4） · ` : ''}档位：${TIER[out.tier](out.barN)}</span>`;
+    $('ansi').innerHTML = ansiHtml(Core.toAnsi(out.rows, S.color));
+
+    $('cols').value = S.cols; $('colsOut').textContent = S.cols;
+    $('lines').value = S.lines; $('linesOut').textContent = S.lines;
+    $('song').value = S.song; $('lyric').checked = S.lyric; $('color').checked = S.color; $('tick').checked = S.tick;
+    document.querySelectorAll('input[name=play]').forEach(r => r.checked = r.value === S.play);
+    document.querySelectorAll('input[name=theme]').forEach(r => r.checked = r.value === S.theme);
+    [...$('presets').children].forEach((b, i) => b.setAttribute('aria-pressed', i === active));
+  }
+
+  function miniTerm(s, caption, note) {
+    const out = Core.render(nowPlaying(s), s.cols, s.lines);
+    const rows = [rowHtml([{ t: '─'.repeat(s.cols), r: 'rule' }]), ...out.rows.map(r => rowHtml(pad2(r), 'st'))].join('');
+    return `<div class="item"><div class="cap"><b>${esc(caption)}</b><span>${esc(note)}</span></div>
+      <div class="term${s.color ? '' : ' nocolor'}"><div class="scroll"><div class="screen" style="width:calc(${s.cols}ch)">${rows}</div></div></div></div>`;
+  }
+
+  // ── 初始化 ──
+  $('presets').innerHTML = PRESETS.map((p, i) => `<button class="chip" type="button" data-i="${i}">${p.label}</button>`).join('');
+  $('song').innerHTML = Object.entries(SONGS).map(([k, v]) => `<option value="${k}">${esc(v.name)}</option>`).join('');
+  $('ladder').innerHTML = [120, 64, 56, 48, 40, 34, 26].map(c => {
+    const s = { ...BASE, cols: c, lines: 16 }, out = Core.render(nowPlaying(s), c, 16);
+    return miniTerm(s, `COLUMNS ${c}`, `可用 ${out.W} 格 · ${TIER[out.tier](out.barN)}`);
+  }).join('');
+  $('gallery').innerHTML = PRESETS.map(p => {
+    const s = { ...BASE, ...p.s };
+    return miniTerm(s, p.label, `${s.cols} × ${s.lines} · ${p.note}`);
+  }).join('');
+
+  $('presets').addEventListener('click', e => {
+    const b = e.target.closest('button'); if (!b) return;
+    active = +b.dataset.i; S = { ...BASE, theme: S.theme, tick: S.tick, ...PRESETS[active].s }; draw();
+  });
+  const set = patch => { Object.assign(S, patch); active = -1; draw(); };
+  $('cols').addEventListener('input', e => set({ cols: +e.target.value }));
+  $('lines').addEventListener('input', e => set({ lines: +e.target.value }));
+  $('song').addEventListener('change', e => set({ song: e.target.value, pos: 134 }));
+  $('lyric').addEventListener('change', e => set({ lyric: e.target.checked }));
+  $('color').addEventListener('change', e => set({ color: e.target.checked }));
+  $('tick').addEventListener('change', e => { S.tick = e.target.checked; draw(); });
+  document.querySelectorAll('input[name=play]').forEach(r => r.addEventListener('change', () => set({ play: r.value })));
+  document.querySelectorAll('input[name=theme]').forEach(r => r.addEventListener('change', () => { S.theme = r.value; draw(); }));
+
+  // 宿主每秒跑一次命令：这里也每秒走一格。
+  setInterval(() => {
+    if (!S.tick || S.play !== 'playing') return;
+    const dur = SONGS[S.song].dur; S.pos = dur > 0 && S.pos + 1 > dur ? 0 : S.pos + 1; draw();
+  }, 1000);
+  addEventListener('resize', fit);
+  measure(); draw();
+  window.__mixly = { get state() { return S; }, draw };
+})();
+</script>
+</body>
+</html>

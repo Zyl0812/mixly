@@ -166,6 +166,8 @@ mixly status --claude    # render the Claude Code status line
 mixly statusline install # install / repair the status line on its own
 ```
 
+The music row shows `♫` during playback and `‖` while paused. As the window narrows, the progress bar gives way first, then the artist and title shrink to preserve elapsed time. At 44 columns by 24 rows or larger, the current lyric appears on a second row during playback. Tracks of unknown length show elapsed time only. Heavy and light strokes keep the bar readable with `NO_COLOR`.
+
 ### Control and JSON output
 
 Only one playback session (CLI `play` or `mixly tui`) runs at a time; starting another fails without interrupting the current one. Control the running session with `control`:
