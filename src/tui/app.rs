@@ -2,21 +2,22 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use crossterm::event::{DisableMouseCapture, EnableMouseCapture};
-use crossterm::execute;
-use crossterm::terminal::{
-    disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
-};
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Position, Rect};
 use ratatui::Terminal;
-use tokio::sync::Mutex;
+use tokio::sync::{mpsc, Mutex};
 use tracing::warn;
 
-use super::events::{poll_event, AppEvent};
+use super::cover::{self, CoverMode, CoverReply, CoverState};
+use super::events::{
+    paste_to_single_line, push_input, AppEvent, Input, InputReader, INPUT_MAX_CHARS,
+};
+use super::motion;
+use super::search::{default_tab, relocate_cursor, SearchReply, SearchSession};
+use super::term::TerminalGuard;
 use super::ui;
 use crate::api::{bilibili_part_song, has_explicit_page, ApiClient, VideoParts};
-use crate::config::{load_config, save_config, AppPaths, ProxyDecision};
+use crate::config::{load_config, save_config, AppPaths, ProxyDecision, UiConfig};
 use crate::lyrics::lyrics_state_from_lrc;
 use crate::models::{
     LoginState, LyricsState, Platform, PlatformLoginInfo, PlayMode, Playlist, Quality, Song,
@@ -249,8 +250,40 @@ pub struct HitZones {
     pub search_tabs: Vec<(Rect, SearchTab)>,
     /// 主列表行区（歌单歌曲 / 搜索结果）：单击选中、双击播放、滚轮
     pub song_rows: Option<RowZone>,
+    /// 底栏右端的「? 帮助」入口：点击打开快捷键浮层（窄窗下也始终保留）
+    pub help_hint: Option<Rect>,
     /// 打开中的浮层，按绘制顺序（后者在上）。命中测试从最顶层往回找
     pub overlays: Vec<OverlayZone>,
+}
+
+/// 后台任务回传给事件循环的消息。网络请求一律不在输入循环里等：任务完成后经
+/// [`App::bg_tx`] 送回，循环每轮开头统一回收，并用各自的代际 / 请求号丢弃过期回复。
+pub enum BgMsg {
+    /// 某个平台的搜索结果
+    Search(SearchReply),
+    /// B 站分 P 列表
+    Parts {
+        request: u64,
+        result: Result<VideoParts, String>,
+    },
+    /// 专辑封面
+    Cover(CoverReply),
+}
+
+/// 进行中的分 P 列表请求。
+pub struct PartsPending {
+    pub request: u64,
+    /// 发起时选中的那首歌：回复到达时选中项若已不是它，就不再弹面板
+    pub key: (Platform, String),
+    pub task: Option<tokio::task::JoinHandle<()>>,
+}
+
+/// 歌词换行过渡。
+#[derive(Debug, Clone, Copy)]
+pub struct LyricAnim {
+    pub at: Instant,
+    /// true = 正常播放推进到下一行（上滑一格 + 变色）；false = 跳转（只变色）
+    pub slide: bool,
 }
 
 pub struct App {
@@ -261,6 +294,14 @@ pub struct App {
     /// 搜索态下当前查看的源标签（音乐 / B站）
     pub search_tab: SearchTab,
     pub search_cursor: usize,
+    /// 本次搜索的分平台进度；`search_results` 由它重建
+    pub search: SearchSession,
+    /// 本次搜索各平台的后台任务（发起新搜索 / 取消 / 离开搜索视图时 abort）
+    pub search_tasks: Vec<tokio::task::JoinHandle<()>>,
+    /// 用户是否在本次搜索结果里手动移动过光标（是：后到的结果插进来时光标跟着歌走）
+    pub search_cursor_manual: bool,
+    /// 用户是否手动切过源标签（是：后到的结果不再自动换标签）
+    pub search_tab_manual: bool,
     pub focus: FocusPane,
     pub input_mode: InputMode,
     pub input_buffer: String,
@@ -296,18 +337,21 @@ pub struct App {
     pub login_infos: Vec<PlatformLoginInfo>,
     /// 进行中的登录状态拉取任务（B站实时校验走网络，不能卡在事件循环里）
     pub login_task: Option<tokio::task::JoinHandle<Vec<PlatformLoginInfo>>>,
-    /// 进行中的搜索任务（三平台并发跑在后台，不阻塞界面；再按 / 发起新搜索会 abort 旧任务）
-    pub search_task: Option<tokio::task::JoinHandle<Result<SearchResults>>>,
+    /// 后台任务回传通道（搜索 / 分 P / 封面），发送端克隆给各任务
+    pub bg_tx: mpsc::UnboundedSender<BgMsg>,
+    pub bg_rx: mpsc::UnboundedReceiver<BgMsg>,
     /// 进行中的切歌加载任务（enrich/resolve/lyrics 并发跑在后台，不阻塞界面）
     pub load_task: Option<tokio::task::JoinHandle<LoadOutcome>>,
     /// 切歌世代计数：每次发起新加载 +1；任务完成时代号若已过期（用户又切了别的歌）就丢弃结果
     pub load_generation: u64,
-    /// ? 切换：快捷键浮层
     /// s 切换：设置浮层（优先平台 / 代理状态）
     pub show_settings: bool,
     /// 运行中的搜索优先平台（设置页可改，并写回配置文件）
     pub prefer: Platform,
+    /// ? 切换：快捷键浮层
     pub show_help: bool,
+    /// 快捷键浮层的滚动行（窄窗单列版内容放不下时可滚；渲染时夹到合法范围）
+    pub help_scroll: usize,
     /// p 切换：B站分 P 面板（选中歌曲是 B 站视频时拉取全部分 P）。
     /// `Some` 即面板打开中——面板内容就是开关本身，不再另设 bool
     pub parts: Option<VideoParts>,
@@ -315,6 +359,10 @@ pub struct App {
     /// 分 P 面板是否持有焦点。面板打开时默认持焦点（弹出来就是为了马上操作），
     /// Tab 才切回主列表
     pub parts_focused: bool,
+    /// 分 P 请求号：每次发起 / 取消都 +1，回复带的号对不上就丢弃
+    pub parts_request: u64,
+    /// 进行中的分 P 列表请求（面板还没打开）
+    pub parts_pending: Option<PartsPending>,
     /// a 切换：「选择歌单」浮层的光标。搜索命中 / 分 P 面板按 a 时弹出，
     /// 打开即持焦点：j/k 选歌单，Enter 确认，Esc 取消
     pub add_picker_cursor: usize,
@@ -328,9 +376,97 @@ pub struct App {
     /// 卡顿看门狗：上次观测到 time_pos 前进时的位置与时刻。
     pub last_progress_pos: f64,
     pub last_progress_at: Instant,
+    /// 进入 TUI 的时刻：转圈等循环动效的时间原点
+    pub started: Instant,
+    /// 本帧的单调时钟读数（每轮循环开头刷新；渲染只读它，测试可以拨表）
+    pub now: Instant,
+    /// 最近一次收到输入事件的时刻（决定空闲时是否降帧）
+    pub last_input: Instant,
+    /// 终端窗口是否持有焦点（失焦时不启动动效并降帧）
+    pub focused: bool,
+    /// 减少动态效果（配置 `ui.reduce_motion`）
+    pub reduce_motion: bool,
+    /// 进行中的歌词换行过渡
+    pub lyric_anim: Option<LyricAnim>,
+    /// 上一帧的当前歌词行，用来发现换行
+    pub lyric_seen: Option<usize>,
+    /// 切曲过渡的起点（歌名淡入）
+    pub song_anim: Option<Instant>,
+    /// 专辑封面的下载 / 缓存 / 出图状态
+    pub cover: CoverState,
 }
 
 impl App {
+    /// 初始状态。登录圆点、代理标记、封面模式等运行期信息由调用方随后填入。
+    pub fn new(playlists: Vec<Playlist>, prefer: Platform, quality: Quality) -> Self {
+        let (bg_tx, bg_rx) = mpsc::unbounded_channel();
+        let now = Instant::now();
+        Self {
+            playlists,
+            playlist_cursor: 0,
+            song_cursor: 0,
+            search_results: SearchResults::default(),
+            search_tab: SearchTab::Music,
+            search_cursor: 0,
+            search: SearchSession::default(),
+            search_tasks: Vec::new(),
+            search_cursor_manual: false,
+            search_tab_manual: false,
+            focus: FocusPane::Songs,
+            input_mode: InputMode::Normal,
+            input_buffer: String::new(),
+            queue: PlayQueue::default(),
+            snap: PlaybackSnapshot::default(),
+            lyrics: LyricsState::default(),
+            status_message: "就绪".into(),
+            proxy_active: false,
+            error: None,
+            view: ViewMode::List,
+            hits: HitZones::default(),
+            last_click: None,
+            drag_seek: None,
+            marquee_epoch: now,
+            mouse: None,
+            name_hovered: false,
+            context_menu: None,
+            confirm_delete_playlist: None,
+            show_queue: false,
+            show_login: false,
+            login_infos: Vec::new(),
+            login_task: None,
+            bg_tx,
+            bg_rx,
+            load_task: None,
+            load_generation: 0,
+            show_settings: false,
+            prefer,
+            show_help: false,
+            help_scroll: 0,
+            parts: None,
+            parts_cursor: 0,
+            parts_focused: false,
+            parts_request: 0,
+            parts_pending: None,
+            add_picker_cursor: 0,
+            pending_add: Vec::new(),
+            quality,
+            login_netease: false,
+            login_qq: false,
+            login_bilibili: false,
+            last_progress_pos: 0.0,
+            last_progress_at: now,
+            started: now,
+            now,
+            last_input: now,
+            focused: true,
+            reduce_motion: false,
+            lyric_anim: None,
+            lyric_seen: None,
+            song_anim: None,
+            cover: CoverState::new(CoverMode::Off),
+        }
+    }
+
     /// 当前搜索源标签的结果列表（光标 search_cursor 始终作用在这个列表上）
     pub fn search_active(&self) -> &[Song] {
         self.search_results.active(self.search_tab)
@@ -340,19 +476,108 @@ impl App {
     pub fn searching(&self) -> bool {
         self.focus == FocusPane::Search
     }
+
+    /// 有没有后台请求在等（顶栏转圈的依据）。
+    pub fn busy(&self) -> bool {
+        self.load_task.is_some()
+            || self.search.pending() > 0
+            || self.parts_pending.is_some()
+            || self.login_task.is_some()
+    }
+
+    /// 动效是否可以启动：没开「减少动态效果」且窗口在前台。
+    pub fn motion_enabled(&self) -> bool {
+        !self.reduce_motion && self.focused
+    }
+
+    /// 歌词换行过渡的进度；没有进行中的过渡返回 `None`。
+    pub fn lyric_progress(&self) -> Option<(f32, bool)> {
+        let anim = self.lyric_anim?;
+        motion::progress(Some(anim.at), self.now, motion::LYRIC_ANIM).map(|p| (p, anim.slide))
+    }
+
+    /// 切曲过渡的进度。
+    pub fn song_progress(&self) -> Option<f32> {
+        motion::progress(self.song_anim, self.now, motion::SONG_ANIM)
+    }
+
+    /// 此刻是否有短动效在跑（决定要不要临时提高帧率）。
+    pub fn animating(&self) -> bool {
+        self.lyric_progress().is_some() || self.song_progress().is_some()
+    }
+
+    /// 当前主列表选中的歌（搜索结果或歌单条目）。
+    pub fn selected_song(&self) -> Option<&Song> {
+        match self.focus {
+            FocusPane::Songs => self
+                .playlists
+                .get(self.playlist_cursor)
+                .and_then(|pl| pl.songs.get(self.song_cursor)),
+            FocusPane::Search => self.search_active().get(self.search_cursor),
+        }
+    }
 }
+
 /// 网络中断导致 time_pos 停滞超过这个时长（且未暂停、未 eof）就判定为卡死，触发重连。
 const STALL_TIMEOUT: Duration = Duration::from_secs(8);
 
-/// mpv 快照（ensure_alive + snapshot，5 次 IPC 往返）至多按这个间隔做一次；
-/// 期间沿用上一次的 app.snap，重绘照旧每轮都做（ratatui 自己 diff，便宜）。
+/// 快照使用 mpv 常连通道。动画额外绘制的帧复用最近一次快照。
 const SNAPSHOT_INTERVAL: Duration = Duration::from_millis(200);
+
+/// 单个平台搜索的等待上限：超过就标记失败，不让状态栏一直转。
+const SEARCH_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// 距上次快照是否已经过了节流间隔（`None` = 从未快照过，立即执行）。
 fn should_snapshot(last: Option<Instant>, now: Instant, interval: Duration) -> bool {
     match last {
         None => true,
         Some(t) => now.saturating_duration_since(t) >= interval,
+    }
+}
+
+/// 这一帧画完后最多等多久再画下一帧（有输入事件会提前醒）。
+///
+/// 只有那几百毫秒的短动效期间才用高帧率；有请求在转圈时 10 帧；播放中 5 帧（刷新
+/// 进度与歌词，和原来一致）；既没在播也没在加载、最近也没人操作时降到 2 帧。
+///
+/// 窗口失焦时不做任何提帧，但播放中 / 有请求在等仍保持常规间隔：这个循环同时负责
+/// 发现一首歌播完并切下一首，放在后台听歌时不能因为降帧让曲间空白变长。
+fn frame_interval(app: &App) -> Duration {
+    if app.focused {
+        if app.animating() {
+            return motion::FRAME_ANIM;
+        }
+        if !app.reduce_motion && app.busy() {
+            return motion::FRAME_BUSY;
+        }
+    }
+    let playing = app.queue.current().is_some() && !app.snap.paused;
+    let waiting = app.busy() || app.cover.loading();
+    let recent_input = app.now.saturating_duration_since(app.last_input) < motion::INPUT_GRACE;
+    // 悬停歌名时跑马灯在滚，也要常规帧率
+    let marquee = app.name_hovered && !app.reduce_motion;
+    let interacting = app.focused && (recent_input || app.drag_seek.is_some() || marquee);
+    if playing || waiting || interacting {
+        motion::FRAME_NORMAL
+    } else {
+        motion::FRAME_IDLE
+    }
+}
+
+/// 发现当前歌词行变了就启动一次换行过渡；过期的过渡顺手清掉。
+fn note_lyric_change(app: &mut App) {
+    let current = app.lyrics.current_index;
+    if current != app.lyric_seen {
+        let slide = matches!((app.lyric_seen, current), (Some(a), Some(b)) if b == a + 1);
+        app.lyric_anim =
+            (app.motion_enabled() && current.is_some()).then_some(LyricAnim { at: app.now, slide });
+        app.lyric_seen = current;
+    }
+    if app.lyric_progress().is_none() {
+        app.lyric_anim = None;
+    }
+    if app.song_progress().is_none() {
+        app.song_anim = None;
     }
 }
 
@@ -366,6 +591,8 @@ pub struct TuiDeps {
     pub prefer: Platform,
     /// 顶栏展示的音质档位（来自 config）
     pub quality: Quality,
+    /// 观感配置：减少动态效果、封面出图方式
+    pub ui: UiConfig,
 }
 
 pub async fn run_tui(deps: TuiDeps) -> Result<()> {
@@ -378,74 +605,41 @@ pub async fn run_tui_in_session(deps: TuiDeps, session: &mut Session) -> Result<
     let mut control = session
         .take_control()
         .context("TUI control receiver unavailable")?;
-    enable_raw_mode()?;
-    let mut stdout = std::io::stdout();
-    execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
+    // raw 模式 / 备用屏 / 鼠标 / 粘贴 / 焦点上报；guard 保证任何退出路径都还原终端
+    let mut guard = TerminalGuard::enter()?;
     // 进 TUI 默认英文输入法（Windows IME 状态是按控制台继承的，与 TUI 无关）；
     // 搜索时用户仍可按 Shift 手动切中文。guard 在 run_tui 返回时 drop 还原。
     let _ime = super::ime::ImeGuard::enter();
-    let backend = CrosstermBackend::new(stdout);
+    let backend = CrosstermBackend::new(std::io::stdout());
     let mut terminal = Terminal::new(backend)?;
 
     let playlists = deps.store.list().unwrap_or_default();
-    let mut app = App {
-        playlists,
-        playlist_cursor: 0,
-        song_cursor: 0,
-        search_results: SearchResults::default(),
-        search_tab: SearchTab::Music,
-        search_cursor: 0,
-        focus: FocusPane::Songs,
-        input_mode: InputMode::Normal,
-        input_buffer: String::new(),
-        queue: PlayQueue::default(),
-        snap: PlaybackSnapshot::default(),
-        lyrics: LyricsState::default(),
-        status_message: "就绪".into(),
-        proxy_active: deps.proxy.as_url().is_some(),
-        error: None,
-        view: ViewMode::List,
-        hits: HitZones::default(),
-        last_click: None,
-        drag_seek: None,
-        marquee_epoch: Instant::now(),
-        mouse: None,
-        name_hovered: false,
-        context_menu: None,
-        confirm_delete_playlist: None,
-        show_queue: false,
-        show_login: false,
-        login_infos: Vec::new(),
-        login_task: None,
-        search_task: None,
-        load_task: None,
-        load_generation: 0,
-        show_help: false,
-        show_settings: false,
-        prefer: deps.prefer,
-        parts: None,
-        parts_cursor: 0,
-        parts_focused: false,
-        add_picker_cursor: 0,
-        pending_add: Vec::new(),
-        quality: deps.quality,
-        login_netease: deps.api.is_logged_in(Platform::Netease),
-        login_qq: deps.api.is_logged_in(Platform::Qq),
-        login_bilibili: deps.api.is_logged_in(Platform::Bilibili),
-        last_progress_pos: 0.0,
-        last_progress_at: Instant::now(),
-    };
+    let mut app = App::new(playlists, deps.prefer, deps.quality);
+    app.proxy_active = deps.proxy.as_url().is_some();
+    app.login_netease = deps.api.is_logged_in(Platform::Netease);
+    app.login_qq = deps.api.is_logged_in(Platform::Qq);
+    app.login_bilibili = deps.api.is_logged_in(Platform::Bilibili);
+    app.reduce_motion = deps.ui.reduce_motion;
+    app.cover = CoverState::new(cover::resolve_mode(&deps.ui.cover, |k| {
+        std::env::var(k).ok()
+    }));
 
     let result = run_loop(&mut terminal, &mut app, &deps, session, &mut control).await;
 
-    disable_raw_mode()?;
-    execute!(
-        terminal.backend_mut(),
-        LeaveAlternateScreen,
-        DisableMouseCapture
-    )?;
-    terminal.show_cursor()?;
+    // 在途的后台请求不再需要；终端上若放着图形协议的封面也一并撤掉
+    abort_search_tasks(&mut app);
+    cancel_parts_request(&mut app);
+    app.cover.cancel_pending();
+    let _ = app.cover.clear_graphics(terminal.backend_mut());
+    guard.restore()?;
     result
+}
+
+/// 事件处理后的去向。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Flow {
+    Continue,
+    Quit,
 }
 
 async fn run_loop(
@@ -460,7 +654,13 @@ async fn run_loop(
     let mut playing_song: Option<Song> = None;
     // mpv 快照节流：None = 还没快照过，立即执行一次。
     let mut last_snapshot: Option<Instant> = None;
+    let cover_client = cover::build_client(&deps.proxy)
+        .inspect_err(|_| warn!("封面代理或 HTTP 客户端配置无效，使用内置封面"))
+        .ok();
+    let mut input_reader = InputReader::default();
     loop {
+        app.now = Instant::now();
+
         // 登录状态拉取在后台跑（B站实时校验是网络请求），完成后同步顶栏圆点。
         if let Some(task) = app.login_task.take() {
             if task.is_finished() {
@@ -484,38 +684,9 @@ async fn run_loop(
             }
         }
 
-        // 搜索在后台跑（三平台并发请求），完成后写回结果，不阻塞事件循环。
-        if let Some(task) = app.search_task.take() {
-            if task.is_finished() {
-                match task.await {
-                    Ok(Ok(results)) => {
-                        app.status_message = format!(
-                            "找到 {} 首（音乐 {} · B站 {}）",
-                            results.total(),
-                            results.music.len(),
-                            results.bilibili.len()
-                        );
-                        // 默认落在有结果的源上：音乐优先，空则 B站
-                        app.search_tab = if results.music.is_empty() && !results.bilibili.is_empty()
-                        {
-                            SearchTab::Bilibili
-                        } else {
-                            SearchTab::Music
-                        };
-                        app.search_results = results;
-                        app.search_cursor = 0;
-                        app.focus = FocusPane::Search;
-                        app.view = ViewMode::List;
-                    }
-                    Ok(Err(e)) => {
-                        app.error = Some(e.to_string());
-                        app.status_message = "搜索失败".into();
-                    }
-                    Err(_) => {} // 任务被 abort（发起了新搜索），丢弃即可
-                }
-            } else {
-                app.search_task = Some(task);
-            }
+        // 搜索 / 分 P / 封面的后台回复：到一个收一个，过期的在各自的 apply 里丢弃。
+        while let Ok(msg) = app.bg_rx.try_recv() {
+            apply_bg(app, msg);
         }
 
         // 切歌加载在后台跑（enrich/resolve/lyrics 并发请求），完成后写回播放状态。
@@ -593,422 +764,656 @@ async fn run_loop(
             }
         }
 
+        if let Some(client) = &cover_client {
+            sync_cover(app, client);
+        }
+        // 上面几步可能等过网络 / mpv，画之前把时钟对准
+        app.now = Instant::now();
+        note_lyric_change(app);
+
         terminal.draw(|f| ui::draw(f, app))?;
+        app.cover.flush_graphics(terminal.backend_mut())?;
 
-        let Some(ev) = poll_event(
-            Duration::from_millis(200),
-            app.input_mode != InputMode::Normal,
-        )?
-        else {
-            continue;
-        };
-
-        if app.input_mode == InputMode::Search {
-            match ev {
-                AppEvent::Quit => {
-                    app.input_mode = InputMode::Normal;
-                    app.input_buffer.clear();
-                    app.status_message = "已取消搜索".into();
-                }
-                AppEvent::Enter => {
-                    let kw = app.input_buffer.trim().to_string();
-                    app.input_mode = InputMode::Normal;
-                    app.input_buffer.clear();
-                    if !kw.is_empty() {
-                        if let Some(task) = app.search_task.take() {
-                            task.abort();
-                        }
-                        app.status_message = format!("搜索「{kw}」中…");
-                        let api = Arc::clone(&deps.api);
-                        let prefer = app.prefer;
-                        app.search_task =
-                            Some(tokio::spawn(
-                                async move { search_all(&api, &kw, prefer).await },
-                            ));
-                    }
-                }
-                AppEvent::Backspace => {
-                    app.input_buffer.pop();
-                }
-                AppEvent::Char(c) => {
-                    app.input_buffer.push(c);
-                }
-                // While searching, j/k etc. become literal chars if Char; map_key sends dedicated events.
-                // Treat unhandled navigation as ignore.
-                _ => {}
-            }
-            continue;
+        let inputs = input_reader.poll(frame_interval(app))?;
+        if !inputs.is_empty() {
+            app.last_input = Instant::now();
         }
-
-        // 歌单名称输入模式（c 新建 / r 重命名）：与搜索共用字符输入键位，Esc 取消。
-        if matches!(
-            app.input_mode,
-            InputMode::CreatePlaylist | InputMode::RenamePlaylist
-        ) {
-            match ev {
-                AppEvent::Quit => {
-                    app.input_mode = InputMode::Normal;
-                    app.input_buffer.clear();
-                    app.status_message = "已取消".into();
-                }
-                AppEvent::Enter => {
-                    let name = app.input_buffer.trim().to_string();
-                    let mode = app.input_mode;
-                    if name.is_empty() {
-                        app.input_mode = InputMode::Normal;
-                        app.input_buffer.clear();
-                        app.status_message = "歌单名称不能为空".into();
-                    } else {
-                        app.input_mode = InputMode::Normal;
-                        app.input_buffer.clear();
-                        match mode {
-                            InputMode::CreatePlaylist => create_playlist(app, deps, &name),
-                            InputMode::RenamePlaylist => rename_current_playlist(app, deps, &name),
-                            _ => unreachable!(),
-                        }
-                    }
-                }
-                AppEvent::Backspace => {
-                    app.input_buffer.pop();
-                }
-                AppEvent::Char(c) => {
-                    app.input_buffer.push(c);
-                }
-                _ => {}
+        for input in inputs {
+            if handle_event(app, deps, input).await == Flow::Quit {
+                return Ok(());
             }
-            if let Some(err) = app.error.take() {
-                app.status_message = err;
-            }
-            continue;
         }
+    }
+}
 
-        // 鼠标事件跟浮层开关无关，统一在这里按命中区分发；下面的浮层守卫只管键盘。
-        if handle_mouse(app, deps, &ev).await {
-            if let Some(err) = app.error.take() {
-                app.status_message = err;
-            }
-            continue;
+/// 往输入框里放一段粘贴内容：多行并成一行，超长截断。
+fn paste_into_input(app: &mut App, text: &str) {
+    let line = paste_to_single_line(text);
+    if line.is_empty() {
+        return;
+    }
+    if push_input(&mut app.input_buffer, &line) {
+        app.status_message = format!("粘贴内容过长，只保留前 {INPUT_MAX_CHARS} 个字符");
+    }
+}
+
+/// 处理一项输入。按键在这里才按「此刻」的输入模式映射成事件。
+async fn handle_event(app: &mut App, deps: &TuiDeps, input: Input) -> Flow {
+    let ev = input.resolve(app.input_mode != InputMode::Normal);
+
+    // 与输入模式 / 浮层无关的终端级事件
+    match ev {
+        AppEvent::FocusGained => {
+            app.focused = true;
+            return Flow::Continue;
         }
-
-        // 右键菜单打开即持焦点：j/k 选择，Enter 执行，Esc 关闭。
-        if app.context_menu.is_some() {
-            let menu_len = menu_actions_len(app);
-            match ev {
-                AppEvent::Quit => break,
-                AppEvent::Escape => app.context_menu = None,
-                AppEvent::Up => {
-                    if let Some(m) = app.context_menu.as_mut() {
-                        m.cursor = m.cursor.saturating_sub(1);
-                    }
-                }
-                AppEvent::Down => {
-                    if let Some(m) = app.context_menu.as_mut() {
-                        if m.cursor + 1 < menu_len {
-                            m.cursor += 1;
-                        }
-                    }
-                }
-                AppEvent::Enter => run_menu_action(app, deps).await,
-                _ => {}
-            }
-            if let Some(err) = app.error.take() {
-                app.status_message = err;
-            }
-            continue;
+        AppEvent::FocusLost => {
+            app.focused = false;
+            // 悬浮与拖拽态都依赖持续的鼠标事件，失焦后收不到，直接清掉
+            app.mouse = None;
+            app.drag_seek = None;
+            return Flow::Continue;
         }
-
-        // 帮助浮层打开时吞掉导航键，只留关闭与退出。
-        if app.show_help {
-            match ev {
-                AppEvent::Quit => break,
-                AppEvent::Escape | AppEvent::ToggleHelp => app.show_help = false,
-                _ => {}
-            }
-            continue;
+        AppEvent::Resize => {
+            // 布局下一帧自动按新尺寸重排；命中区是旧尺寸的，拖拽先停
+            app.drag_seek = None;
+            app.cover.invalidate_graphics();
+            return Flow::Continue;
         }
+        AppEvent::Tick => return Flow::Continue,
+        // 能收到按键 / 鼠标就说明窗口在前台：个别终端不上报「重获焦点」，靠这里兜底
+        _ => app.focused = true,
+    }
 
-        // 「选择歌单」浮层打开即持焦点：j/k 选歌单，Enter 确认，Esc/a 取消。
-        if !app.pending_add.is_empty() {
-            match ev {
-                AppEvent::Quit => break,
-                AppEvent::Escape | AppEvent::Add => {
-                    close_add_picker(app);
-                    app.status_message = "已取消加入歌单".into();
-                }
-                AppEvent::Up => {
-                    if app.add_picker_cursor > 0 {
-                        app.add_picker_cursor -= 1;
-                    }
-                }
-                AppEvent::Down => {
-                    if app.add_picker_cursor + 1 < app.playlists.len() {
-                        app.add_picker_cursor += 1;
-                    }
-                }
-                AppEvent::Enter => confirm_add_picker(app, deps),
-                _ => {}
-            }
-            if let Some(err) = app.error.take() {
-                app.status_message = err;
-            }
-            continue;
-        }
-
-        // 设置浮层打开即持焦点：Enter 切换优先平台，Esc / s 关闭。
-        if app.show_settings {
-            match ev {
-                AppEvent::Quit => break,
-                AppEvent::Escape => app.show_settings = false,
-                AppEvent::ToggleSettings => app.show_settings = false,
-                AppEvent::Enter => cycle_prefer(app),
-                _ => {}
-            }
-            if let Some(err) = app.error.take() {
-                app.status_message = err;
-            }
-            continue;
-        }
-
-        // 登录浮层打开时吞掉导航键，只留关闭与退出。
-        if app.show_login {
-            match ev {
-                AppEvent::Quit => break,
-                AppEvent::Escape | AppEvent::ToggleLogin => app.show_login = false,
-                _ => {}
-            }
-            continue;
-        }
-
+    if app.input_mode == InputMode::Search {
         match ev {
-            AppEvent::Quit => break,
-            // Esc 先关分 P 面板，再退出搜索结果视图，最后才退出程序
-            AppEvent::Escape => {
-                if app.parts.is_some() {
-                    close_parts(app);
-                    app.status_message = "已关闭分 P 面板".into();
-                } else if app.focus != FocusPane::Search {
-                    break;
-                } else {
-                    app.search_results.clear();
-                    app.search_cursor = 0;
-                    app.search_tab = SearchTab::Music;
-                    app.focus = FocusPane::Songs;
-                    app.status_message = "已返回歌单".into();
-                }
-            }
-            AppEvent::ToggleHelp => app.show_help = true,
-            AppEvent::ToggleQueue => {
-                app.show_queue = !app.show_queue;
-                app.status_message = if app.show_queue {
-                    "队列浮层：开".into()
-                } else {
-                    "队列浮层：关".into()
-                };
-            }
-            AppEvent::ToggleLogin => {
-                app.show_login = true;
-                // 正在拉就不重复起任务；完成后 loop 顶部回收结果
-                if app.login_task.is_none() {
-                    app.status_message = "正在检查登录状态…".into();
-                    let api = Arc::clone(&deps.api);
-                    app.login_task = Some(tokio::spawn(async move { api.login_statuses().await }));
-                }
-            }
-            AppEvent::ToggleSettings => {
-                app.show_settings = true;
-            }
-            AppEvent::ToggleView => {
-                app.view = app.view.toggled();
-            }
-            AppEvent::NextPlaylist => {
-                if app.parts.is_some() {
-                    app.parts_focused = !app.parts_focused;
-                    app.status_message = if app.parts_focused {
-                        "焦点：分 P 面板（j/k 选 P，Enter 播放，a 加此 P，Ctrl+a 加全部）".into()
-                    } else {
-                        "焦点：主列表".into()
-                    };
-                } else if app.searching() {
-                    // 搜索态：Tab 在两个结果源（音乐 / B站）之间切换
-                    app.search_tab = app.search_tab.toggled();
-                    app.search_cursor = 0;
-                } else {
-                    shift_playlist(app, 1);
-                }
-            }
-            AppEvent::PrevPlaylist => {
-                if app.parts.is_some() {
-                    app.parts_focused = !app.parts_focused;
-                } else if app.searching() {
-                    app.search_tab = app.search_tab.toggled();
-                    app.search_cursor = 0;
-                } else {
-                    shift_playlist(app, -1);
-                }
-            }
-            AppEvent::Up => {
-                if app.parts_focused {
-                    if app.parts_cursor > 0 {
-                        app.parts_cursor -= 1;
-                    }
-                } else {
-                    match app.focus {
-                        FocusPane::Songs => {
-                            if app.song_cursor > 0 {
-                                app.song_cursor -= 1;
-                            }
-                        }
-                        FocusPane::Search => {
-                            if app.search_cursor > 0 {
-                                app.search_cursor -= 1;
-                            }
-                        }
-                    }
-                }
-            }
-            AppEvent::Down => {
-                if app.parts_focused {
-                    let len = app.parts.as_ref().map(|v| v.parts.len()).unwrap_or(0);
-                    if app.parts_cursor + 1 < len {
-                        app.parts_cursor += 1;
-                    }
-                } else {
-                    match app.focus {
-                        FocusPane::Songs => {
-                            let len = app
-                                .playlists
-                                .get(app.playlist_cursor)
-                                .map(|p| p.songs.len())
-                                .unwrap_or(0);
-                            if app.song_cursor + 1 < len {
-                                app.song_cursor += 1;
-                            }
-                        }
-                        FocusPane::Search => {
-                            if app.search_cursor + 1 < app.search_active().len() {
-                                app.search_cursor += 1;
-                            }
-                        }
-                    }
-                }
+            AppEvent::Quit => {
+                app.input_mode = InputMode::Normal;
+                app.input_buffer.clear();
+                app.status_message = "已取消搜索".into();
             }
             AppEvent::Enter => {
-                if app.parts_focused {
-                    play_selected_part(app, deps).await;
-                } else {
-                    play_selected(app, deps).await;
-                }
-            }
-            AppEvent::Space => {
-                let player = deps.player.lock().await;
-                let _ = player.toggle_pause().await;
-            }
-            AppEvent::Next => {
-                if app.queue.next_manual() {
-                    if let Err(e) = load_current(app, deps).await {
-                        app.error = Some(e.to_string());
-                    }
-                }
-            }
-            AppEvent::Prev => {
-                if app.queue.prev_manual() {
-                    if let Err(e) = load_current(app, deps).await {
-                        app.error = Some(e.to_string());
-                    }
-                }
-            }
-            AppEvent::Search => {
-                if let Some(task) = app.search_task.take() {
-                    task.abort();
-                }
-                app.input_mode = InputMode::Search;
+                let kw = app.input_buffer.trim().to_string();
+                app.input_mode = InputMode::Normal;
                 app.input_buffer.clear();
-                app.status_message = "输入关键词后按 Enter 搜索，Esc 取消".into();
-            }
-            AppEvent::Add => {
-                if app.parts_focused {
-                    // 分 P 面板：单 P 弹出歌单选择
-                    if let Some(v) = app.parts.clone() {
-                        if let Some(part) = v.parts.get(app.parts_cursor) {
-                            open_add_picker(app, vec![bilibili_part_song(&v, part)]);
-                        }
-                    }
-                } else if app.focus == FocusPane::Search {
-                    if let Some(song) = app.search_active().get(app.search_cursor).cloned() {
-                        open_add_picker(app, vec![song]);
-                    } else {
-                        app.status_message = "没有选中的搜索结果".into();
-                    }
-                } else {
-                    app.status_message = "a：在搜索结果或分 P 面板中选歌加入歌单".into();
+                if !kw.is_empty() {
+                    start_search(app, deps, &kw);
                 }
             }
-            AppEvent::AddAll => {
-                // 分 P 面板开着（不限焦点）：整个视频的全部 P 弹出歌单选择
-                if let Some(v) = app.parts.clone() {
-                    let songs: Vec<Song> =
-                        v.parts.iter().map(|p| bilibili_part_song(&v, p)).collect();
-                    open_add_picker(app, songs);
-                } else {
-                    app.status_message = "先按 p 打开 B 站视频的分 P 面板".into();
-                }
+            AppEvent::Backspace => {
+                app.input_buffer.pop();
             }
-            AppEvent::ToggleParts => toggle_parts(app, deps).await,
-            AppEvent::VolumeUp => nudge_volume(app, deps, 5.0).await,
-            AppEvent::VolumeDown => nudge_volume(app, deps, -5.0).await,
-            AppEvent::SeekForward => {
-                let player = deps.player.lock().await;
-                let _ = player.seek_relative(5.0).await;
+            AppEvent::Char(c) => {
+                push_input(&mut app.input_buffer, c.encode_utf8(&mut [0; 4]));
             }
-            AppEvent::SeekBack => {
-                let player = deps.player.lock().await;
-                let _ = player.seek_relative(-5.0).await;
-            }
-            AppEvent::CycleMode => {
-                app.queue.cycle_mode();
-                app.status_message = format!("模式: {}", app.queue.mode.label());
-            }
-            AppEvent::DeleteSong => delete_selected_song(app, deps),
-            AppEvent::DeletePlaylist => delete_current_playlist(app, deps),
-            AppEvent::CreatePlaylist => {
-                app.input_mode = InputMode::CreatePlaylist;
-                app.input_buffer.clear();
-                app.status_message = "输入新歌单名称，Enter 确认，Esc 取消".into();
-            }
-            AppEvent::RenamePlaylist => {
-                if let Some(pl) = app.playlists.get(app.playlist_cursor) {
-                    app.input_mode = InputMode::RenamePlaylist;
-                    app.input_buffer = pl.name.clone();
-                    app.status_message = "重命名歌单，Enter 确认，Esc 取消".into();
-                } else {
-                    app.status_message = "没有可重命名的歌单".into();
-                }
-            }
-            AppEvent::MoveSongUp => {
-                if let Err(e) = move_selected_song(app, deps, -1) {
-                    app.error = Some(e.to_string());
-                }
-            }
-            AppEvent::MoveSongDown => {
-                if let Err(e) = move_selected_song(app, deps, 1) {
-                    app.error = Some(e.to_string());
-                }
-            }
-            // 鼠标事件在上面的 handle_mouse 里已经消化掉了
-            AppEvent::MouseMove { .. }
-            | AppEvent::MouseDown { .. }
-            | AppEvent::MouseRightDown { .. }
-            | AppEvent::MouseDrag { .. }
-            | AppEvent::MouseUp { .. }
-            | AppEvent::MouseWheel { .. } => {}
-            AppEvent::Char(_) | AppEvent::Backspace | AppEvent::Tick => {}
+            AppEvent::Paste(text) => paste_into_input(app, &text),
+            // While searching, j/k etc. become literal chars if Char; map_key sends dedicated events.
+            // Treat unhandled navigation as ignore.
+            _ => {}
         }
+        return Flow::Continue;
+    }
 
+    // 歌单名称输入模式（c 新建 / r 重命名）：与搜索共用字符输入键位，Esc 取消。
+    if matches!(
+        app.input_mode,
+        InputMode::CreatePlaylist | InputMode::RenamePlaylist
+    ) {
+        match ev {
+            AppEvent::Quit => {
+                app.input_mode = InputMode::Normal;
+                app.input_buffer.clear();
+                app.status_message = "已取消".into();
+            }
+            AppEvent::Enter => {
+                let name = app.input_buffer.trim().to_string();
+                let mode = app.input_mode;
+                if name.is_empty() {
+                    app.input_mode = InputMode::Normal;
+                    app.input_buffer.clear();
+                    app.status_message = "歌单名称不能为空".into();
+                } else {
+                    app.input_mode = InputMode::Normal;
+                    app.input_buffer.clear();
+                    match mode {
+                        InputMode::CreatePlaylist => create_playlist(app, deps, &name),
+                        InputMode::RenamePlaylist => rename_current_playlist(app, deps, &name),
+                        _ => unreachable!(),
+                    }
+                }
+            }
+            AppEvent::Backspace => {
+                app.input_buffer.pop();
+            }
+            AppEvent::Char(c) => {
+                push_input(&mut app.input_buffer, c.encode_utf8(&mut [0; 4]));
+            }
+            AppEvent::Paste(text) => paste_into_input(app, &text),
+            _ => {}
+        }
         if let Some(err) = app.error.take() {
             app.status_message = err;
         }
+        return Flow::Continue;
     }
-    Ok(())
+
+    // 普通模式下的粘贴：整段忽略。逐字符当快捷键执行的话，一段文字里的 q / d / x
+    // 就是「退出 / 删歌 / 删歌单」。
+    if let AppEvent::Paste(text) = &ev {
+        if !text.trim().is_empty() {
+            app.status_message = "已忽略粘贴内容：先按 / 进入搜索再粘贴".into();
+        }
+        return Flow::Continue;
+    }
+
+    // 鼠标事件跟浮层开关无关，统一在这里按命中区分发；下面的浮层守卫只管键盘。
+    if handle_mouse(app, deps, &ev).await {
+        if let Some(err) = app.error.take() {
+            app.status_message = err;
+        }
+        return Flow::Continue;
+    }
+
+    // 右键菜单打开即持焦点：j/k 选择，Enter 执行，Esc 关闭。
+    if app.context_menu.is_some() {
+        let menu_len = menu_actions_len(app);
+        match ev {
+            AppEvent::Quit => return Flow::Quit,
+            AppEvent::Escape => app.context_menu = None,
+            AppEvent::Up => {
+                if let Some(m) = app.context_menu.as_mut() {
+                    m.cursor = m.cursor.saturating_sub(1);
+                }
+            }
+            AppEvent::Down => {
+                if let Some(m) = app.context_menu.as_mut() {
+                    if m.cursor + 1 < menu_len {
+                        m.cursor += 1;
+                    }
+                }
+            }
+            AppEvent::Enter => run_menu_action(app, deps).await,
+            _ => {}
+        }
+        if let Some(err) = app.error.take() {
+            app.status_message = err;
+        }
+        return Flow::Continue;
+    }
+
+    // 帮助浮层打开时只留滚动、关闭与退出（窄窗单列版内容放不下，j/k 滚动）。
+    if app.show_help {
+        match ev {
+            AppEvent::Quit => return Flow::Quit,
+            AppEvent::Escape | AppEvent::ToggleHelp => close_help(app),
+            AppEvent::Up => app.help_scroll = app.help_scroll.saturating_sub(1),
+            // 上限在渲染时按实际可视高度夹住
+            AppEvent::Down => app.help_scroll = app.help_scroll.saturating_add(1),
+            _ => {}
+        }
+        return Flow::Continue;
+    }
+
+    // 「选择歌单」浮层打开即持焦点：j/k 选歌单，Enter 确认，Esc/a 取消。
+    if !app.pending_add.is_empty() {
+        match ev {
+            AppEvent::Quit => return Flow::Quit,
+            AppEvent::Escape | AppEvent::Add => {
+                close_add_picker(app);
+                app.status_message = "已取消加入歌单".into();
+            }
+            AppEvent::Up => {
+                if app.add_picker_cursor > 0 {
+                    app.add_picker_cursor -= 1;
+                }
+            }
+            AppEvent::Down => {
+                if app.add_picker_cursor + 1 < app.playlists.len() {
+                    app.add_picker_cursor += 1;
+                }
+            }
+            AppEvent::Enter => confirm_add_picker(app, deps),
+            _ => {}
+        }
+        if let Some(err) = app.error.take() {
+            app.status_message = err;
+        }
+        return Flow::Continue;
+    }
+
+    // 设置浮层打开即持焦点：Enter 切换优先平台，Esc / s 关闭。
+    if app.show_settings {
+        match ev {
+            AppEvent::Quit => return Flow::Quit,
+            AppEvent::Escape => app.show_settings = false,
+            AppEvent::ToggleSettings => app.show_settings = false,
+            AppEvent::Enter => cycle_prefer(app),
+            _ => {}
+        }
+        if let Some(err) = app.error.take() {
+            app.status_message = err;
+        }
+        return Flow::Continue;
+    }
+
+    // 登录浮层打开时吞掉导航键，只留关闭与退出。
+    if app.show_login {
+        match ev {
+            AppEvent::Quit => return Flow::Quit,
+            AppEvent::Escape | AppEvent::ToggleLogin => app.show_login = false,
+            _ => {}
+        }
+        return Flow::Continue;
+    }
+
+    match ev {
+        AppEvent::Quit => return Flow::Quit,
+        // Esc 先关分 P 面板（或取消还在拉的分 P 请求），再退出搜索结果视图，最后才退出程序
+        AppEvent::Escape => {
+            if app.parts.is_some() {
+                close_parts(app);
+                app.status_message = "已关闭分 P 面板".into();
+            } else if app.parts_pending.is_some() {
+                cancel_parts_request(app);
+                app.status_message = "已取消拉取分 P 列表".into();
+            } else if app.focus != FocusPane::Search {
+                return Flow::Quit;
+            } else {
+                leave_search(app);
+                app.status_message = "已返回歌单".into();
+            }
+        }
+        AppEvent::ToggleHelp => {
+            app.show_help = true;
+            app.help_scroll = 0;
+        }
+        AppEvent::ToggleQueue => {
+            app.show_queue = !app.show_queue;
+            app.status_message = if app.show_queue {
+                "队列浮层：开".into()
+            } else {
+                "队列浮层：关".into()
+            };
+        }
+        AppEvent::ToggleLogin => {
+            app.show_login = true;
+            // 正在拉就不重复起任务；完成后 loop 顶部回收结果
+            if app.login_task.is_none() {
+                app.status_message = "正在检查登录状态…".into();
+                let api = Arc::clone(&deps.api);
+                app.login_task = Some(tokio::spawn(async move { api.login_statuses().await }));
+            }
+        }
+        AppEvent::ToggleSettings => {
+            app.show_settings = true;
+        }
+        AppEvent::ToggleView => {
+            app.view = app.view.toggled();
+        }
+        AppEvent::NextPlaylist => {
+            if app.parts.is_some() {
+                app.parts_focused = !app.parts_focused;
+                app.status_message = if app.parts_focused {
+                    "焦点：分 P 面板（j/k 选 P，Enter 播放，a 加此 P，Ctrl+a 加全部）".into()
+                } else {
+                    "焦点：主列表".into()
+                };
+            } else if app.searching() {
+                // 搜索态：Tab 在两个结果源（音乐 / B站）之间切换
+                switch_search_tab(app, app.search_tab.toggled());
+            } else {
+                shift_playlist(app, 1);
+            }
+        }
+        AppEvent::PrevPlaylist => {
+            if app.parts.is_some() {
+                app.parts_focused = !app.parts_focused;
+            } else if app.searching() {
+                switch_search_tab(app, app.search_tab.toggled());
+            } else {
+                shift_playlist(app, -1);
+            }
+        }
+        AppEvent::Up => {
+            if app.parts_focused {
+                if app.parts_cursor > 0 {
+                    app.parts_cursor -= 1;
+                }
+            } else {
+                match app.focus {
+                    FocusPane::Songs => {
+                        if app.song_cursor > 0 {
+                            app.song_cursor -= 1;
+                        }
+                    }
+                    FocusPane::Search => {
+                        app.search_cursor_manual = true;
+                        if app.search_cursor > 0 {
+                            app.search_cursor -= 1;
+                        }
+                    }
+                }
+            }
+        }
+        AppEvent::Down => {
+            if app.parts_focused {
+                let len = app.parts.as_ref().map(|v| v.parts.len()).unwrap_or(0);
+                if app.parts_cursor + 1 < len {
+                    app.parts_cursor += 1;
+                }
+            } else {
+                match app.focus {
+                    FocusPane::Songs => {
+                        let len = app
+                            .playlists
+                            .get(app.playlist_cursor)
+                            .map(|p| p.songs.len())
+                            .unwrap_or(0);
+                        if app.song_cursor + 1 < len {
+                            app.song_cursor += 1;
+                        }
+                    }
+                    FocusPane::Search => {
+                        app.search_cursor_manual = true;
+                        if app.search_cursor + 1 < app.search_active().len() {
+                            app.search_cursor += 1;
+                        }
+                    }
+                }
+            }
+        }
+        AppEvent::Enter => {
+            if app.parts_focused {
+                play_selected_part(app, deps).await;
+            } else {
+                play_selected(app, deps);
+            }
+        }
+        AppEvent::Space => {
+            let player = deps.player.lock().await;
+            let _ = player.toggle_pause().await;
+        }
+        AppEvent::Next => {
+            if app.queue.next_manual() {
+                if let Err(e) = load_current(app, deps).await {
+                    app.error = Some(e.to_string());
+                }
+            }
+        }
+        AppEvent::Prev => {
+            if app.queue.prev_manual() {
+                if let Err(e) = load_current(app, deps).await {
+                    app.error = Some(e.to_string());
+                }
+            }
+        }
+        AppEvent::Search => {
+            // 重新输入关键词：还没回来的平台不等了，已经到的结果先留在屏幕上
+            if cancel_search(app) {
+                refresh_search_results(app);
+            }
+            app.input_mode = InputMode::Search;
+            app.input_buffer.clear();
+            app.status_message = "输入关键词后按 Enter 搜索，Esc 取消".into();
+        }
+        AppEvent::Add => {
+            if app.parts_focused {
+                // 分 P 面板：单 P 弹出歌单选择
+                if let Some(v) = app.parts.clone() {
+                    if let Some(part) = v.parts.get(app.parts_cursor) {
+                        open_add_picker(app, vec![bilibili_part_song(&v, part)]);
+                    }
+                }
+            } else if app.focus == FocusPane::Search {
+                if let Some(song) = app.search_active().get(app.search_cursor).cloned() {
+                    open_add_picker(app, vec![song]);
+                } else {
+                    app.status_message = "没有选中的搜索结果".into();
+                }
+            } else {
+                app.status_message = "a：在搜索结果或分 P 面板中选歌加入歌单".into();
+            }
+        }
+        AppEvent::AddAll => {
+            // 分 P 面板开着（不限焦点）：整个视频的全部 P 弹出歌单选择
+            if let Some(v) = app.parts.clone() {
+                let songs: Vec<Song> = v.parts.iter().map(|p| bilibili_part_song(&v, p)).collect();
+                open_add_picker(app, songs);
+            } else {
+                app.status_message = "先按 p 打开 B 站视频的分 P 面板".into();
+            }
+        }
+        AppEvent::ToggleParts => toggle_parts(app, deps),
+        AppEvent::VolumeUp => nudge_volume(app, deps, 5.0).await,
+        AppEvent::VolumeDown => nudge_volume(app, deps, -5.0).await,
+        AppEvent::SeekForward => {
+            let player = deps.player.lock().await;
+            let _ = player.seek_relative(5.0).await;
+        }
+        AppEvent::SeekBack => {
+            let player = deps.player.lock().await;
+            let _ = player.seek_relative(-5.0).await;
+        }
+        AppEvent::CycleMode => {
+            app.queue.cycle_mode();
+            app.status_message = format!("模式: {}", app.queue.mode.label());
+        }
+        AppEvent::DeleteSong => delete_selected_song(app, deps),
+        AppEvent::DeletePlaylist => delete_current_playlist(app, deps),
+        AppEvent::CreatePlaylist => {
+            app.input_mode = InputMode::CreatePlaylist;
+            app.input_buffer.clear();
+            app.status_message = "输入新歌单名称，Enter 确认，Esc 取消".into();
+        }
+        AppEvent::RenamePlaylist => {
+            if let Some(pl) = app.playlists.get(app.playlist_cursor) {
+                app.input_mode = InputMode::RenamePlaylist;
+                app.input_buffer = pl.name.clone();
+                app.status_message = "重命名歌单，Enter 确认，Esc 取消".into();
+            } else {
+                app.status_message = "没有可重命名的歌单".into();
+            }
+        }
+        AppEvent::MoveSongUp => {
+            if let Err(e) = move_selected_song(app, deps, -1) {
+                app.error = Some(e.to_string());
+            }
+        }
+        AppEvent::MoveSongDown => {
+            if let Err(e) = move_selected_song(app, deps, 1) {
+                app.error = Some(e.to_string());
+            }
+        }
+        // 鼠标事件在上面的 handle_mouse 里已经消化掉了
+        AppEvent::MouseMove { .. }
+        | AppEvent::MouseDown { .. }
+        | AppEvent::MouseRightDown { .. }
+        | AppEvent::MouseDrag { .. }
+        | AppEvent::MouseUp { .. }
+        | AppEvent::MouseWheel { .. } => {}
+        // 终端级事件与粘贴在函数开头已经处理
+        AppEvent::Char(_)
+        | AppEvent::Backspace
+        | AppEvent::Tick
+        | AppEvent::Paste(_)
+        | AppEvent::FocusGained
+        | AppEvent::FocusLost
+        | AppEvent::Resize => {}
+    }
+
+    if let Some(err) = app.error.take() {
+        app.status_message = err;
+    }
+    Flow::Continue
+}
+
+// ── 后台回复 ────────────────────────────────────────────────────────────
+
+/// 回收一条后台消息。过期的回复（旧搜索 / 已取消的分 P / 上一首的封面）在各自分支里丢弃。
+fn apply_bg(app: &mut App, msg: BgMsg) {
+    match msg {
+        BgMsg::Search(reply) => apply_search_reply(app, reply),
+        BgMsg::Parts { request, result } => apply_parts_reply(app, request, result),
+        BgMsg::Cover(reply) => {
+            app.cover.accept(reply);
+        }
+    }
+}
+
+// ── 搜索 ────────────────────────────────────────────────────────────────
+
+fn abort_search_tasks(app: &mut App) {
+    for task in app.search_tasks.drain(..) {
+        task.abort();
+    }
+}
+
+/// 取消在途的搜索请求（已到的结果保留）。返回是否真的取消了什么。
+fn cancel_search(app: &mut App) -> bool {
+    abort_search_tasks(app);
+    app.search.cancel()
+}
+
+/// 离开搜索视图：作废在途请求、清空结果、焦点回到歌单。
+fn leave_search(app: &mut App) {
+    abort_search_tasks(app);
+    app.search.reset();
+    app.search_results.clear();
+    app.search_cursor = 0;
+    app.search_cursor_manual = false;
+    app.search_tab = SearchTab::Music;
+    app.search_tab_manual = false;
+    app.focus = FocusPane::Songs;
+}
+
+/// 手动切换搜索源标签（Tab / 点击标签）。
+fn switch_search_tab(app: &mut App, tab: SearchTab) {
+    app.search_tab_manual = true;
+    if app.search_tab != tab {
+        app.search_tab = tab;
+        app.search_cursor = 0;
+        app.search_cursor_manual = false;
+    }
+}
+
+/// 发起搜索：立刻进入搜索视图，三个平台各起一个后台请求，谁先回来谁先上屏。
+fn start_search(app: &mut App, deps: &TuiDeps, keyword: &str) {
+    abort_search_tasks(app);
+    let (generation, launch) = app.search.begin(
+        keyword,
+        app.prefer,
+        deps.api.is_logged_in(Platform::Bilibili),
+    );
+    app.search_results.clear();
+    app.search_cursor = 0;
+    app.search_cursor_manual = false;
+    app.search_tab = SearchTab::Music;
+    app.search_tab_manual = false;
+    app.focus = FocusPane::Search;
+    app.view = ViewMode::List;
+    app.status_message = format!("搜索「{keyword}」中…");
+    for platform in launch {
+        let api = Arc::clone(&deps.api);
+        let tx = app.bg_tx.clone();
+        let kw = keyword.to_string();
+        app.search_tasks.push(tokio::spawn(async move {
+            let result =
+                match tokio::time::timeout(SEARCH_TIMEOUT, api.search(platform, &kw, 15)).await {
+                    Ok(Ok(songs)) => Ok(songs),
+                    Ok(Err(e)) => {
+                        warn!(%platform, error = %e, "search platform failed");
+                        Err(e.to_string())
+                    }
+                    Err(_) => {
+                        warn!(%platform, "search platform timed out");
+                        Err("超时".to_string())
+                    }
+                };
+            let _ = tx.send(BgMsg::Search(SearchReply {
+                generation,
+                platform,
+                result,
+            }));
+        }));
+    }
+}
+
+/// 按会话状态重建两个标签页的列表，并把标签与光标安置好：
+/// 用户没碰过就跟随默认规则（音乐优先、首行），碰过就原地不动、光标跟着歌走。
+fn refresh_search_results(app: &mut App) {
+    let new = app.search.results();
+    if !app.search_tab_manual && !app.search_cursor_manual {
+        app.search_tab = default_tab(&new);
+    }
+    app.search_cursor = relocate_cursor(
+        app.search_results.active(app.search_tab),
+        app.search_cursor,
+        new.active(app.search_tab),
+        app.search_cursor_manual,
+    );
+    app.search_results = new;
+}
+
+/// 一个平台的搜索结果到了。旧搜索的迟到回复、被取消的请求在 `accept` 处被拒收。
+fn apply_search_reply(app: &mut App, reply: SearchReply) {
+    if !app.search.accept(reply) {
+        return;
+    }
+    refresh_search_results(app);
+    let total = app.search_results.total();
+    let (done, asked) = app.search.progress();
+    app.status_message = if done < asked {
+        format!(
+            "搜索「{}」中… 已返回 {done}/{asked} 个平台，{total} 首",
+            app.search.keyword
+        )
+    } else {
+        app.search_tasks.clear();
+        let mut msg = format!(
+            "找到 {total} 首（音乐 {} · B站 {}）",
+            app.search_results.music.len(),
+            app.search_results.bilibili.len()
+        );
+        let failed: Vec<&str> = app
+            .search
+            .failed()
+            .into_iter()
+            .map(Platform::label_zh)
+            .collect();
+        if !failed.is_empty() {
+            msg.push_str(&format!(" · {} 失败", failed.join("/")));
+        }
+        msg
+    };
+}
+
+// ── 专辑封面 ────────────────────────────────────────────────────────────
+
+/// 让封面状态跟上当前曲目。只在播放页才下载（列表页不显示封面，不浪费流量）；
+/// 下载跑在后台任务里，换歌会作废上一张，回复按代际 + 地址核对后才入缓存。
+fn sync_cover(app: &mut App, client: &reqwest::Client) {
+    if app.view != ViewMode::Play {
+        return;
+    }
+    let url = app.queue.current().and_then(|s| s.cover_url.clone());
+    if let Some((generation, url)) = app.cover.want(url.as_deref()) {
+        let tx = app.bg_tx.clone();
+        let client = client.clone();
+        let task = tokio::spawn(async move {
+            let image = cover::fetch(&client, &url).await;
+            let _ = tx.send(BgMsg::Cover(CoverReply {
+                generation,
+                url,
+                image,
+            }));
+        });
+        app.cover.set_pending_task(task);
+    }
+}
+
+fn close_help(app: &mut App) {
+    app.show_help = false;
+    app.help_scroll = 0;
 }
 
 /// Tab / [ ] 切歌单。切走时丢掉搜索结果，回到该歌单的歌曲列表。
@@ -1021,10 +1426,7 @@ fn shift_playlist(app: &mut App, delta: i32) {
     let cur = app.playlist_cursor as i32;
     app.playlist_cursor = (cur + delta).rem_euclid(n as i32) as usize;
     app.song_cursor = 0;
-    app.search_results.clear();
-    app.search_cursor = 0;
-    app.search_tab = SearchTab::Music;
-    app.focus = FocusPane::Songs;
+    leave_search(app);
     app.view = ViewMode::List;
 }
 
@@ -1065,21 +1467,30 @@ fn persist_prefer(p: Platform) -> Result<()> {
     save_config(&paths.config_file, &cfg)
 }
 
-/// p：开/关 B站分 P 面板。打开时按选中歌曲（搜索结果或歌单条目）拉取全部分 P。
-async fn toggle_parts(app: &mut App, deps: &TuiDeps) {
+/// 作废进行中的分 P 请求（关闭、换歌、重新发起时）。请求号前进后，
+/// 它的回复即使已经在通道里也会被 [`apply_parts_reply`] 丢弃。
+fn cancel_parts_request(app: &mut App) {
+    app.parts_request += 1;
+    if let Some(pending) = app.parts_pending.take() {
+        if let Some(task) = pending.task {
+            task.abort();
+        }
+    }
+}
+
+/// p：开/关 B站分 P 面板。打开时按选中歌曲（搜索结果或歌单条目）在后台拉取全部分 P，
+/// 不占输入循环——拉取期间照常能移动、播放、取消（再按 p 或 Esc）。
+fn toggle_parts(app: &mut App, deps: &TuiDeps) {
     if app.parts.is_some() {
         close_parts(app);
         return;
     }
-    let song = match app.focus {
-        FocusPane::Songs => app
-            .playlists
-            .get(app.playlist_cursor)
-            .and_then(|pl| pl.songs.get(app.song_cursor))
-            .cloned(),
-        FocusPane::Search => app.search_active().get(app.search_cursor).cloned(),
-    };
-    let Some(song) = song else {
+    if app.parts_pending.is_some() {
+        cancel_parts_request(app);
+        app.status_message = "已取消拉取分 P 列表".into();
+        return;
+    }
+    let Some(song) = app.selected_song().cloned() else {
         app.status_message = "没有选中的歌曲".into();
         return;
     };
@@ -1087,8 +1498,38 @@ async fn toggle_parts(app: &mut App, deps: &TuiDeps) {
         app.status_message = "仅 B 站视频支持分 P".into();
         return;
     }
-    app.status_message = "拉取分 P 列表…".into();
-    match deps.api.bilibili_parts(&song.id).await {
+    app.status_message = "拉取分 P 列表…（再按 p 取消）".into();
+    app.parts_request += 1;
+    let request = app.parts_request;
+    let api = Arc::clone(&deps.api);
+    let tx = app.bg_tx.clone();
+    let id = song.id.clone();
+    let task = tokio::spawn(async move {
+        let result = api.bilibili_parts(&id).await.map_err(|e| e.to_string());
+        let _ = tx.send(BgMsg::Parts { request, result });
+    });
+    app.parts_pending = Some(PartsPending {
+        request,
+        key: (song.platform, song.id),
+        task: Some(task),
+    });
+}
+
+/// 分 P 列表回来了。只有「请求号对得上」且「选中的还是发起时那首歌」才弹面板：
+/// 关闭 / 取消 / 换歌 / 重新打开之后到达的旧回复一律不回填。
+fn apply_parts_reply(app: &mut App, request: u64, result: Result<VideoParts, String>) {
+    if app.parts_pending.as_ref().map(|p| p.request) != Some(request) {
+        return;
+    }
+    let Some(pending) = app.parts_pending.take() else {
+        return;
+    };
+    let selected = app.selected_song().map(|s| (s.platform, s.id.clone()));
+    if selected.as_ref() != Some(&pending.key) {
+        app.status_message = "选中项已变化，分 P 列表未打开".into();
+        return;
+    }
+    match result {
         Ok(v) if v.parts.len() > 1 => {
             let n = v.parts.len();
             app.parts = Some(v);
@@ -1098,12 +1539,12 @@ async fn toggle_parts(app: &mut App, deps: &TuiDeps) {
             app.status_message = format!("共 {n} P，j/k 选择，Enter 播放，Tab 返回主列表");
         }
         Ok(_) => app.status_message = "该视频只有一个分 P".into(),
-        Err(e) => app.error = Some(format!("分 P 拉取失败: {e}")),
+        Err(e) => app.status_message = format!("分 P 拉取失败: {e}"),
     }
 }
 
 /// B 站多 P 视频（未显式指定 P）展开为按 P 顺序的全部条目；否则返回 None。
-async fn expand_bilibili_parts(api: &ApiClient, song: Song) -> Option<Vec<Song>> {
+async fn expand_bilibili_parts(api: &ApiClient, song: &Song) -> Option<Vec<Song>> {
     if song.platform != Platform::Bilibili || has_explicit_page(&song.id) {
         return None;
     }
@@ -1420,6 +1861,7 @@ fn handle_right_down(app: &mut App, x: u16, y: u16) {
             let searching = app.searching();
             let target = if searching {
                 app.search_cursor = idx;
+                app.search_cursor_manual = true;
                 MenuTarget::SearchSong
             } else {
                 // 搜索无结果时列表显示的仍是歌单，焦点也一并归位，菜单动作才落在同一行
@@ -1453,7 +1895,7 @@ async fn run_menu_action(app: &mut App, deps: &TuiDeps) {
     };
     // 目标行/歌单在菜单弹出时就已经选中了，这里只管动作。
     match action {
-        MenuAction::Play => play_selected(app, deps).await,
+        MenuAction::Play => play_selected(app, deps),
         MenuAction::RemoveFromPlaylist => delete_selected_song(app, deps),
         MenuAction::MoveUp | MenuAction::MoveDown => {
             let delta = if action == MenuAction::MoveUp { -1 } else { 1 };
@@ -1557,11 +1999,16 @@ async fn handle_mouse_down(app: &mut App, deps: &TuiDeps, x: u16, y: u16) {
         .copied()
         .find(|(rect, _)| rect.contains(Position::new(x, y)));
     if let Some((_, tab)) = search_tab {
-        if app.search_tab != tab {
-            app.search_tab = tab;
-            app.search_cursor = 0;
-        }
+        switch_search_tab(app, tab);
         return;
+    }
+    // 底栏的「? 帮助」入口：窄窗里别的提示都挤掉了，它还在，点一下等价于按 ?
+    if let Some(r) = app.hits.help_hint {
+        if r.contains(Position::new(x, y)) {
+            app.show_help = true;
+            app.help_scroll = 0;
+            return;
+        }
     }
     if let Some(zone) = app.hits.song_rows {
         if let Some(idx) = zone.index_at(x, y) {
@@ -1621,7 +2068,7 @@ fn close_overlay(app: &mut App, kind: OverlayKind) {
             close_add_picker(app);
             app.status_message = "已取消加入歌单".into();
         }
-        OverlayKind::Help => app.show_help = false,
+        OverlayKind::Help => close_help(app),
         OverlayKind::Login => app.show_login = false,
         OverlayKind::Settings => app.show_settings = false,
         OverlayKind::ContextMenu => app.context_menu = None,
@@ -1654,8 +2101,11 @@ fn handle_wheel(app: &mut App, x: u16, y: u16, lines: i32) {
                     m.cursor = clamp_move(m.cursor, lines, len);
                 }
             }
-            OverlayKind::Queue | OverlayKind::Help | OverlayKind::Login | OverlayKind::Settings => {
+            // 上限在渲染时按实际可视高度夹住
+            OverlayKind::Help => {
+                app.help_scroll = (app.help_scroll as i32 + lines).max(0) as usize;
             }
+            OverlayKind::Queue | OverlayKind::Login | OverlayKind::Settings => {}
         }
         return;
     }
@@ -1669,6 +2119,7 @@ fn handle_wheel(app: &mut App, x: u16, y: u16, lines: i32) {
             app.song_cursor = clamp_move(app.song_cursor, lines, len);
         }
         FocusPane::Search => {
+            app.search_cursor_manual = true;
             app.search_cursor = clamp_move(app.search_cursor, lines, app.search_active().len());
         }
     }
@@ -1681,10 +2132,7 @@ fn select_playlist(app: &mut App, idx: usize) {
     }
     app.playlist_cursor = idx;
     app.song_cursor = 0;
-    app.search_results.clear();
-    app.search_cursor = 0;
-    app.search_tab = SearchTab::Music;
-    app.focus = FocusPane::Songs;
+    leave_search(app);
     app.view = ViewMode::List;
 }
 
@@ -1693,11 +2141,12 @@ async fn click_song_row(app: &mut App, deps: &TuiDeps, idx: usize, double: bool)
     let searching = app.searching();
     if searching {
         app.search_cursor = idx;
+        app.search_cursor_manual = true;
     } else {
         app.song_cursor = idx;
     }
     if double {
-        play_selected(app, deps).await;
+        play_selected(app, deps);
     }
 }
 
@@ -1724,46 +2173,28 @@ async fn play_selected_part(app: &mut App, deps: &TuiDeps) {
 }
 
 /// 播放主列表当前选中（Enter 与双击共用）：歌单整单排队 / 搜索结果单曲（多 P 展开）。
-async fn play_selected(app: &mut App, deps: &TuiDeps) {
-    match app.focus {
+fn play_selected(app: &mut App, deps: &TuiDeps) {
+    let (songs, index) = match app.focus {
         FocusPane::Songs => {
-            // 歌单播放：选中的 B 站多 P 视频就地展开为全部 P，从 P1 播起，
-            // 播完继续歌单后续曲目
-            let pl_songs = app
-                .playlists
-                .get(app.playlist_cursor)
-                .map(|pl| pl.songs.clone());
-            if let Some(mut songs) = pl_songs {
-                if let Some(sel) = songs.get(app.song_cursor).cloned() {
-                    let expanded = expand_bilibili_parts(&deps.api, sel).await;
-                    if let Some(parts) = expanded {
-                        app.status_message = format!("多 P 视频：已展开 {} P 连播", parts.len());
-                        songs.splice(app.song_cursor..app.song_cursor + 1, parts);
-                    }
-                }
-                app.queue = PlayQueue::from_songs(songs);
-                app.queue.jump(app.song_cursor);
-                if let Err(e) = load_current(app, deps).await {
-                    app.error = Some(e.to_string());
-                }
+            let Some(playlist) = app.playlists.get(app.playlist_cursor) else {
+                return;
+            };
+            if app.song_cursor >= playlist.songs.len() {
+                return;
             }
+            (playlist.songs.clone(), app.song_cursor)
         }
         FocusPane::Search => {
-            if let Some(song) = app.search_active().get(app.search_cursor).cloned() {
-                // B 站多 P 视频：默认按 P 顺序从第一个开始连播
-                let songs = expand_bilibili_parts(&deps.api, song.clone())
-                    .await
-                    .unwrap_or_else(|| vec![song]);
-                if songs.len() > 1 {
-                    app.status_message = format!("多 P 视频：共 {} P，按顺序连播", songs.len());
-                }
-                app.queue = PlayQueue::from_songs(songs);
-                if let Err(e) = load_current(app, deps).await {
-                    app.error = Some(e.to_string());
-                }
-            }
+            let Some(song) = app.search_active().get(app.search_cursor) else {
+                return;
+            };
+            (vec![song.clone()], 0)
         }
-    }
+    };
+    cancel_parts_request(app);
+    app.queue = PlayQueue::from_songs(songs);
+    app.queue.jump(index);
+    start_load(app, deps, None, 0, true);
 }
 
 /// 点击音量格：直接设到目标音量。AO 未初始化（未播过歌）时音量未知，不编数。
@@ -1833,7 +2264,7 @@ async fn seek_absolute_to(app: &mut App, deps: &TuiDeps, target: f64) {
 /// （见 [`apply_load_outcome`] 里 `retries_left` 的处理）。
 async fn load_after_eof(app: &mut App, deps: &TuiDeps) -> Result<()> {
     let attempts = app.queue.len().max(1) as u32;
-    start_load(app, deps, None, attempts - 1);
+    start_load(app, deps, None, attempts - 1, false);
     Ok(())
 }
 
@@ -1864,35 +2295,8 @@ fn note_progress_and_check_stall(app: &mut App) -> bool {
 async fn recover_stalled_playback(app: &mut App, deps: &TuiDeps) -> Result<()> {
     let resume_at = app.snap.time_pos;
     app.status_message = "播放卡顿，正在重新连接…".into();
-    start_load(app, deps, Some(resume_at), 0);
+    start_load(app, deps, Some(resume_at), 0, false);
     Ok(())
-}
-
-/// 三平台并发搜索，结果分两个源：QQ + 网易云合并进 music（prefer 在前），B站单独成源。
-async fn search_all(api: &ApiClient, keyword: &str, prefer: Platform) -> Result<SearchResults> {
-    // 音乐源顺序：prefer 是 QQ/网易云时优先它；prefer 是 B站 也按默认 QQ 在前。
-    let music_order = match prefer {
-        Platform::Netease => [Platform::Netease, Platform::Qq],
-        _ => [Platform::Qq, Platform::Netease],
-    };
-    let mut order: Vec<Platform> = music_order.to_vec();
-    // Bilibili 未登录时跳过
-    if api.is_logged_in(Platform::Bilibili) {
-        order.push(Platform::Bilibili);
-    }
-    let results =
-        futures_util::future::join_all(order.iter().map(|p| api.search(*p, keyword, 15))).await;
-    let mut out = SearchResults::default();
-    for (p, result) in order.iter().zip(results) {
-        match result {
-            Ok(mut s) => match p {
-                Platform::Bilibili => out.bilibili.append(&mut s),
-                _ => out.music.append(&mut s),
-            },
-            Err(e) => warn!(%p, error = %e, "search platform failed"),
-        }
-    }
-    Ok(out)
 }
 
 /// `delta`: -1 上移，+1 下移。仅在焦点为歌曲列表时生效。
@@ -1935,6 +2339,7 @@ pub struct LoadOutcome {
     resume_at: Option<f64>,
     retries_left: u32,
     song: Song,
+    parts: Option<Vec<Song>>,
     track: Result<crate::relay::TrackSource>,
     lyrics: Result<String>,
 }
@@ -1942,7 +2347,13 @@ pub struct LoadOutcome {
 /// 发起一次切歌加载：同步段设状态栏 + 重置跑马灯，网络段（enrich/resolve/lyrics
 /// 并发跑，三者都只依赖 song 本身）丢进后台任务，立刻返回，不阻塞事件循环。
 /// 发起前会 abort 上一个还没完成的加载任务。
-fn start_load(app: &mut App, deps: &TuiDeps, resume_at: Option<f64>, retries_left: u32) {
+fn start_load(
+    app: &mut App,
+    deps: &TuiDeps,
+    resume_at: Option<f64>,
+    retries_left: u32,
+    expand_parts: bool,
+) {
     let Some(song) = app.queue.current().cloned() else {
         return;
     };
@@ -1954,17 +2365,29 @@ fn start_load(app: &mut App, deps: &TuiDeps, resume_at: Option<f64>, retries_lef
     app.status_message = format!("加载中 {}", song.name);
     // 新歌从头开始滚动歌名
     app.marquee_epoch = Instant::now();
+    // 切曲：歌名做一次短淡入（减少动态效果 / 失焦时不做）
+    app.song_anim = app.motion_enabled().then(Instant::now);
     let api = Arc::clone(&deps.api);
     app.load_task = Some(tokio::spawn(async move {
+        let parts = if expand_parts {
+            expand_bilibili_parts(&api, &song).await
+        } else {
+            None
+        };
+        let song = parts
+            .as_ref()
+            .and_then(|songs| songs.first())
+            .unwrap_or(&song);
         let (enriched, track, lyrics) = tokio::join!(
-            api.enrich_song_metadata(&song),
-            api.resolve_track(&song),
+            api.enrich_song_metadata(song),
+            api.resolve_track(song),
             api.lyrics(song.platform, &song.id),
         );
         LoadOutcome {
             generation,
             resume_at,
             retries_left,
+            parts,
             song: enriched,
             track,
             lyrics,
@@ -1982,7 +2405,7 @@ fn handle_load_failure(
     err: String,
 ) {
     if retries_left > 0 && advance_after_load_failure(&mut app.queue) {
-        start_load(app, deps, resume_at, retries_left - 1);
+        start_load(app, deps, resume_at, retries_left - 1, false);
     } else if resume_at.is_some() {
         app.error = Some(format!("卡顿重连失败: {err}"));
     } else {
@@ -1994,7 +2417,10 @@ fn handle_load_failure(
 ///（NEVER call load_current while holding the player mutex 的约束在这里天然满足：
 /// 这段代码本来就不在任何 player 锁里跑）。
 async fn apply_load_outcome(app: &mut App, deps: &TuiDeps, outcome: LoadOutcome) -> Option<Song> {
-    let song = outcome.song.clone();
+    let song = outcome.song;
+    if let Some(parts) = outcome.parts {
+        app.queue.expand_current(parts);
+    }
     app.queue.update_current(song.clone());
     match deps.store.backfill_album(&song) {
         Ok(true) => match deps.store.list() {
@@ -2057,7 +2483,9 @@ async fn apply_load_outcome(app: &mut App, deps: &TuiDeps, outcome: LoadOutcome)
 /// 兼容原签名的薄包装：发起后台加载，同步部分总是成功。真正的失败（拿不到播放
 /// 链接、mpv loadfile 失败等）在后台任务回来后由 [`apply_load_outcome`] 写进 `app.error`。
 async fn load_current(app: &mut App, deps: &TuiDeps) -> Result<()> {
-    start_load(app, deps, None, 0);
+    // 手动换歌：还在拉的分 P 列表不再需要，回来也不弹面板
+    cancel_parts_request(app);
+    start_load(app, deps, None, 0, false);
     Ok(())
 }
 
@@ -2148,6 +2576,307 @@ mod tests {
         assert_eq!(click_seek_ratio(bar, 6, 10), None);
         assert_eq!(click_seek_ratio(bar, 47, 10), None);
         assert_eq!(click_seek_ratio(Rect::new(7, 10, 0, 1), 7, 10), None);
+    }
+
+    fn song_of(platform: Platform, id: &str) -> Song {
+        Song {
+            platform,
+            id: id.into(),
+            name: id.into(),
+            artists: vec![],
+            album: None,
+            duration_ms: None,
+            cover_url: None,
+        }
+    }
+
+    fn bare_app() -> App {
+        App::new(Vec::new(), Platform::Qq, Quality::Exhigh)
+    }
+
+    fn search_reply(generation: u64, platform: Platform, ids: &[&str]) -> SearchReply {
+        SearchReply {
+            generation,
+            platform,
+            result: Ok(ids.iter().map(|id| song_of(platform, id)).collect()),
+        }
+    }
+
+    /// 快源先到即可选可播；用户手动选中后，更优先的平台后到并插在前面，
+    /// 光标跟着那首歌走（platform + id），标签页也不被后到的结果拉走。
+    #[test]
+    fn search_replies_stream_in_and_keep_manual_selection() {
+        let mut app = bare_app();
+        let (generation, _) = app.search.begin("晴天", Platform::Qq, true);
+        app.focus = FocusPane::Search;
+
+        apply_search_reply(
+            &mut app,
+            search_reply(generation, Platform::Netease, &["n1", "n2"]),
+        );
+        assert_eq!(app.search_active().len(), 2, "快源的结果立即可用");
+        assert_eq!(app.search_cursor, 0);
+        assert!(app.status_message.contains("1/3"), "{}", app.status_message);
+        assert!(app.busy(), "还有平台没回来");
+
+        // 用户手动选中 n2
+        app.search_cursor = 1;
+        app.search_cursor_manual = true;
+
+        apply_search_reply(
+            &mut app,
+            search_reply(generation, Platform::Qq, &["q1", "q2", "q3"]),
+        );
+        let ids: Vec<&str> = app.search_active().iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, ["q1", "q2", "q3", "n1", "n2"], "优先平台仍排在前");
+        assert_eq!(app.search_cursor, 4);
+        assert_eq!(app.search_active()[app.search_cursor].id, "n2");
+
+        apply_search_reply(
+            &mut app,
+            search_reply(generation, Platform::Bilibili, &["BV1"]),
+        );
+        assert_eq!(app.search_tab, SearchTab::Music);
+        assert_eq!(app.search_active()[app.search_cursor].id, "n2");
+        assert_eq!(app.status_message, "找到 6 首（音乐 5 · B站 1）");
+        assert!(!app.busy());
+    }
+
+    /// 用户没碰过时沿用原来的落点规则：音乐优先、首行；只有 B 站有结果才落 B 站。
+    #[test]
+    fn untouched_search_follows_default_tab_and_top_row() {
+        let mut app = bare_app();
+        let (generation, _) = app.search.begin("晴天", Platform::Qq, true);
+        app.focus = FocusPane::Search;
+
+        apply_search_reply(
+            &mut app,
+            search_reply(generation, Platform::Bilibili, &["BV1", "BV2"]),
+        );
+        assert_eq!(app.search_tab, SearchTab::Bilibili, "只有 B 站有结果");
+        apply_search_reply(
+            &mut app,
+            search_reply(generation, Platform::Netease, &["n1"]),
+        );
+        assert_eq!(app.search_tab, SearchTab::Music, "音乐一到就回到音乐标签");
+        assert_eq!(app.search_cursor, 0);
+
+        // 手动切到 B 站后，再到的音乐结果不能把标签拉回去
+        switch_search_tab(&mut app, SearchTab::Bilibili);
+        apply_search_reply(&mut app, search_reply(generation, Platform::Qq, &["q1"]));
+        assert_eq!(app.search_tab, SearchTab::Bilibili);
+        assert_eq!(app.search_results.music.len(), 2);
+    }
+
+    /// 迟到 / 取消 / 换搜索 / 离开搜索视图：旧回复都不能出现在列表里。
+    #[test]
+    fn stale_search_replies_do_not_leak() {
+        let mut app = bare_app();
+        let (first, _) = app.search.begin("晴天", Platform::Qq, true);
+        app.focus = FocusPane::Search;
+
+        // 换搜索
+        let (second, _) = app.search.begin("夜曲", Platform::Qq, true);
+        apply_search_reply(&mut app, search_reply(first, Platform::Qq, &["旧"]));
+        assert!(app.search_results.music.is_empty());
+
+        // 取消（按 / 重新输入）：已到的留着，没到的不再收
+        apply_search_reply(&mut app, search_reply(second, Platform::Qq, &["q1"]));
+        assert!(cancel_search(&mut app));
+        apply_search_reply(&mut app, search_reply(second, Platform::Netease, &["迟到"]));
+        let ids: Vec<&str> = app
+            .search_results
+            .music
+            .iter()
+            .map(|s| s.id.as_str())
+            .collect();
+        assert_eq!(ids, ["q1"]);
+        assert!(!app.busy());
+
+        // 离开搜索视图（Esc / 切歌单）：清空，回复照样拒收
+        leave_search(&mut app);
+        assert_eq!(app.focus, FocusPane::Songs);
+        apply_search_reply(&mut app, search_reply(second, Platform::Bilibili, &["BV1"]));
+        assert!(!app.search_results.has_any());
+    }
+
+    fn video_parts(n: u32) -> VideoParts {
+        VideoParts {
+            bvid: "BV1xx411c7mD".into(),
+            title: "示例合集".into(),
+            author: "UP".into(),
+            tname: None,
+            pic: None,
+            parts: (1..=n)
+                .map(|i| crate::api::VideoPart {
+                    page: i,
+                    cid: i as u64,
+                    part: format!("第 {i} 讲"),
+                    duration_ms: None,
+                })
+                .collect(),
+        }
+    }
+
+    /// 模拟「按了 p、请求已发出」：返回请求号。
+    fn begin_parts(app: &mut App) -> u64 {
+        let song = app.selected_song().cloned().expect("要有选中项");
+        app.parts_request += 1;
+        app.parts_pending = Some(PartsPending {
+            request: app.parts_request,
+            key: (song.platform, song.id),
+            task: None,
+        });
+        app.parts_request
+    }
+
+    /// 分 P 请求在后台跑；关闭、换歌、重新打开之后，旧回复不能把面板回填出来。
+    #[test]
+    fn stale_parts_reply_is_not_backfilled() {
+        let mut app = bare_app();
+        app.focus = FocusPane::Search;
+        app.search_tab = SearchTab::Bilibili;
+        app.search_results.bilibili = vec![
+            song_of(Platform::Bilibili, "BV1"),
+            song_of(Platform::Bilibili, "BV2"),
+        ];
+
+        // 关闭 / 取消（再按 p 或 Esc）后回复才到
+        let first = begin_parts(&mut app);
+        cancel_parts_request(&mut app);
+        apply_parts_reply(&mut app, first, Ok(video_parts(3)));
+        assert!(app.parts.is_none(), "取消后的回复不回填");
+        assert!(!app.busy());
+
+        // 重新打开：旧请求的回复不能冒充新请求
+        let second = begin_parts(&mut app);
+        assert_ne!(first, second);
+        apply_parts_reply(&mut app, first, Ok(video_parts(3)));
+        assert!(app.parts.is_none());
+        assert!(app.parts_pending.is_some(), "新请求仍在等待");
+
+        // 换歌（选中项变了）：回复到达也不弹面板
+        app.search_cursor = 1;
+        apply_parts_reply(&mut app, second, Ok(video_parts(3)));
+        assert!(app.parts.is_none());
+        assert!(app.parts_pending.is_none());
+
+        // 正常路径：请求号对、选中项没变 → 打开并持焦点
+        let third = begin_parts(&mut app);
+        apply_parts_reply(&mut app, third, Ok(video_parts(3)));
+        assert_eq!(app.parts.as_ref().map(|v| v.parts.len()), Some(3));
+        assert!(app.parts_focused);
+
+        // 单 P 视频：不开面板，只提示
+        close_parts(&mut app);
+        let fourth = begin_parts(&mut app);
+        apply_parts_reply(&mut app, fourth, Ok(video_parts(1)));
+        assert!(app.parts.is_none());
+        assert_eq!(app.status_message, "该视频只有一个分 P");
+    }
+
+    fn with_lyrics(app: &mut App, current: usize) {
+        app.lyrics = LyricsState {
+            lines: (0..6).map(|i| (i as f64, format!("第{i}行"))).collect(),
+            current_index: Some(current),
+        };
+    }
+
+    /// 高帧率只出现在几百毫秒的短动效期间；空闲时降到最低。
+    #[test]
+    fn frame_rate_is_high_only_during_short_animations() {
+        let mut app = bare_app();
+        // 刚有过输入：常规帧率，操作反馈不拖沓
+        assert_eq!(frame_interval(&app), motion::FRAME_NORMAL);
+        // 没在播、没在加载、也没人操作：空闲
+        app.now = app.started + Duration::from_secs(5);
+        assert_eq!(frame_interval(&app), motion::FRAME_IDLE);
+
+        // 播放中：常规帧率（刷新进度/歌词）；暂停后回到空闲
+        app.queue = PlayQueue::from_songs(vec![song_of(Platform::Qq, "a")]);
+        app.snap.paused = false;
+        assert_eq!(frame_interval(&app), motion::FRAME_NORMAL);
+        app.snap.paused = true;
+        assert_eq!(frame_interval(&app), motion::FRAME_IDLE);
+
+        // 歌词换行：过渡期间高帧率，时长一过立刻降回
+        with_lyrics(&mut app, 2);
+        note_lyric_change(&mut app);
+        assert!(app.lyric_anim.is_some());
+        assert_eq!(frame_interval(&app), motion::FRAME_ANIM);
+        app.now += motion::LYRIC_ANIM;
+        note_lyric_change(&mut app);
+        assert!(app.lyric_anim.is_none(), "过渡结束即清除");
+        assert_eq!(frame_interval(&app), motion::FRAME_IDLE);
+
+        // 正常推进到下一行才带上滑；跳转只变色
+        app.lyrics.current_index = Some(3);
+        note_lyric_change(&mut app);
+        assert!(app.lyric_anim.is_some_and(|a| a.slide));
+        app.lyrics.current_index = Some(0);
+        note_lyric_change(&mut app);
+        assert!(app.lyric_anim.is_some_and(|a| !a.slide));
+        app.now += motion::LYRIC_ANIM;
+        note_lyric_change(&mut app);
+
+        // 有请求在等：转圈用的中等帧率
+        app.search.begin("x", Platform::Qq, true);
+        assert_eq!(frame_interval(&app), motion::FRAME_BUSY);
+
+        // 失焦：不再为转圈提帧，但请求在等 / 播放中仍按常规间隔轮询（切歌不能变慢）
+        app.focused = false;
+        assert_eq!(frame_interval(&app), motion::FRAME_NORMAL);
+        app.search.reset();
+        assert_eq!(frame_interval(&app), motion::FRAME_IDLE);
+        app.snap.paused = false;
+        assert_eq!(frame_interval(&app), motion::FRAME_NORMAL);
+        // 失焦期间换行不启动过渡
+        app.lyrics.current_index = Some(1);
+        note_lyric_change(&mut app);
+        assert!(app.lyric_anim.is_none());
+    }
+
+    /// 减少动态效果：不启动任何过渡，也不为转圈提帧。
+    #[test]
+    fn reduce_motion_never_starts_animations() {
+        let mut app = bare_app();
+        app.reduce_motion = true;
+        app.now = app.started + Duration::from_secs(5);
+        app.queue = PlayQueue::from_songs(vec![song_of(Platform::Qq, "a")]);
+        app.snap.paused = false;
+
+        with_lyrics(&mut app, 2);
+        note_lyric_change(&mut app);
+        app.lyrics.current_index = Some(3);
+        note_lyric_change(&mut app);
+        assert!(app.lyric_anim.is_none());
+        assert_eq!(app.lyric_seen, Some(3), "仍然跟踪当前行");
+        assert!(!app.motion_enabled());
+        assert!(!app.animating());
+        assert_eq!(frame_interval(&app), motion::FRAME_NORMAL);
+
+        app.search.begin("x", Platform::Qq, true);
+        assert_eq!(
+            frame_interval(&app),
+            motion::FRAME_NORMAL,
+            "转圈是静态符号，不需要提帧"
+        );
+    }
+
+    /// 输入框粘贴：多行并成一行，长度封顶。
+    #[test]
+    fn paste_into_input_is_single_line_and_bounded() {
+        let mut app = bare_app();
+        app.input_mode = InputMode::Search;
+        paste_into_input(&mut app, "周杰伦\r\n晴天\n");
+        assert_eq!(app.input_buffer, "周杰伦 晴天");
+        paste_into_input(&mut app, "\n\n");
+        assert_eq!(app.input_buffer, "周杰伦 晴天", "纯空白粘贴不改输入");
+
+        app.input_buffer.clear();
+        paste_into_input(&mut app, &"长".repeat(INPUT_MAX_CHARS + 50));
+        assert_eq!(app.input_buffer.chars().count(), INPUT_MAX_CHARS);
+        assert!(app.status_message.contains("过长"));
     }
 
     #[test]

@@ -420,6 +420,14 @@ impl PlayQueue {
     }
 
     /// 用补全后的元数据覆盖当前曲（播放时 enrich 后写回队列，供 UI 展示）。
+    /// 当前选中的整段视频在后台解析为多 P，保留下标和其余歌单曲目。
+    pub(crate) fn expand_current(&mut self, parts: Vec<Song>) {
+        if self.current().is_some() && !parts.is_empty() {
+            self.songs.splice(self.index..=self.index, parts);
+            self.rebuild_shuffle();
+        }
+    }
+
     pub fn update_current(&mut self, song: Song) {
         if let Some(slot) = self.songs.get_mut(self.index) {
             *slot = song;
@@ -432,6 +440,20 @@ mod tests {
     use super::*;
     use crate::models::Platform;
     use tempfile::tempdir;
+
+    #[test]
+    fn expanding_current_track_preserves_its_position_and_following_tracks() {
+        let mut queue =
+            PlayQueue::from_songs(["before", "video", "after"].map(sample_song).to_vec());
+        queue.jump(1);
+        queue.expand_current(vec![sample_song("p1"), sample_song("p2")]);
+        assert_eq!(queue.current().unwrap().id, "p1");
+        for id in ["p2", "after"] {
+            assert!(queue.advance());
+            assert_eq!(queue.current().unwrap().id, id);
+        }
+        assert!(!queue.advance());
+    }
 
     fn sample_song(id: &str) -> Song {
         Song {

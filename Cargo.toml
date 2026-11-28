@@ -16,7 +16,8 @@ clap = { version = "4", features = ["derive"] }
 crossterm = "0.28"
 directories = "6"
 futures-util = "0.3"
-image = { version = "0.25", default-features = false, features = ["png"] }
+# png：内嵌 Logo；jpeg/webp：播放页专辑封面（三平台封面基本是这两种）
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 interprocess = { version = "2", features = ["tokio"] }
 # Bilibili WBI 签名需要 MD5（复用 lockfile 中已存在的 md5 crate）
 md5 = "0.8"

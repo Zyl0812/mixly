@@ -18,6 +18,9 @@ pub struct Config {
     /// TUI 主题名：对应 config_dir/theme/<theme>.theme.toml，缺省 organic（内置）
     #[serde(default = "default_theme")]
     pub theme: String,
+    /// TUI 观感开关（减少动态效果、封面渲染方式）
+    #[serde(default)]
+    pub ui: UiConfig,
 }
 
 fn default_theme() -> String {
@@ -31,6 +34,32 @@ impl Default for Config {
             proxy: ProxyConfig::default(),
             player: PlayerConfig::default(),
             theme: default_theme(),
+            ui: UiConfig::default(),
+        }
+    }
+}
+
+/// TUI 观感配置。全部字段可省略，缺省即「动效开 + 封面自动」。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UiConfig {
+    /// 减少动态效果：关掉歌词/切曲过渡、转圈与跑马灯，界面只在状态变化时更新
+    #[serde(default)]
+    pub reduce_motion: bool,
+    /// 播放页专辑封面：auto（默认，按终端能力选）| blocks（半块字符格）|
+    /// kitty（kitty 图形协议）| off（始终用内置 Logo）
+    #[serde(default = "default_cover")]
+    pub cover: String,
+}
+
+fn default_cover() -> String {
+    "auto".into()
+}
+
+impl Default for UiConfig {
+    fn default() -> Self {
+        Self {
+            reduce_motion: false,
+            cover: default_cover(),
         }
     }
 }
@@ -380,6 +409,18 @@ mod tests {
         let mut cfg4 = Config::default();
         cfg4.general.preferred_platform = "不存在的平台".into();
         assert_eq!(preferred_platform_from_config(&cfg4), Platform::Qq);
+    }
+
+    /// 旧配置文件没有 `ui` 段：照常解析，取默认（动效开、封面 auto）。
+    #[test]
+    fn ui_section_is_optional_and_defaults() {
+        let cfg: Config = serde_json::from_str(r#"{"theme":"organic"}"#).unwrap();
+        assert_eq!(cfg.ui, UiConfig::default());
+        assert!(!cfg.ui.reduce_motion);
+        assert_eq!(cfg.ui.cover, "auto");
+        let cfg: Config = serde_json::from_str(r#"{"ui":{"reduce_motion":true}}"#).unwrap();
+        assert!(cfg.ui.reduce_motion);
+        assert_eq!(cfg.ui.cover, "auto");
     }
 
     #[test]

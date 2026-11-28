@@ -1,5 +1,7 @@
+#[cfg(not(windows))]
+use crossterm::event;
 use crossterm::event::{
-    self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
+    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
 };
 use std::time::Duration;
 
@@ -85,42 +87,133 @@ pub enum AppEvent {
     ToggleSettings,
     Char(char),
     Backspace,
+    /// 终端标记的整段粘贴。原文未清洗，
+    /// 由输入框按单行规则处理；普通模式下直接忽略，不当快捷键执行
+    Paste(String),
+    /// 终端窗口重新获得焦点：恢复动效
+    FocusGained,
+    /// 终端窗口失去焦点：清悬浮/拖拽态，停动效
+    FocusLost,
+    /// 终端尺寸变化：下一帧按新尺寸重排（封面图形位置同时失效）
+    Resize,
     Tick,
 }
 
-pub fn poll_event(timeout: Duration, search_mode: bool) -> std::io::Result<Option<AppEvent>> {
-    if !event::poll(timeout)? {
-        return Ok(None);
-    }
-    match event::read()? {
-        Event::Key(key) => {
-            if key.kind == KeyEventKind::Release {
-                return Ok(Some(AppEvent::Tick));
+/// 一次最多归并的原始事件数：粘贴大段文本时也不会无限占住事件循环。
+const MAX_BATCH: usize = 4096;
+/// 输入框最多保留的字符数（粘贴整篇文章也只取开头）。
+pub const INPUT_MAX_CHARS: usize = 200;
+
+#[derive(Default)]
+pub struct InputReader {
+    #[cfg(windows)]
+    windows: super::win_input::WindowsInput,
+}
+
+impl InputReader {
+    pub fn poll(&mut self, timeout: Duration) -> std::io::Result<Vec<Input>> {
+        #[cfg(windows)]
+        let raw = self.windows.read_batch(timeout, MAX_BATCH)?;
+        #[cfg(not(windows))]
+        let raw = {
+            if !event::poll(timeout)? {
+                return Ok(Vec::new());
             }
-            Ok(Some(if search_mode {
-                map_key_search(key)
-            } else {
-                map_key_normal(key)
-            }))
+            let mut batch = vec![event::read()?];
+            while batch.len() < MAX_BATCH && event::poll(Duration::ZERO)? {
+                batch.push(event::read()?);
+            }
+            batch
+        };
+        Ok(coalesce(raw))
+    }
+}
+
+/// 归并后的一项输入。按键保留原始事件、到处理时才映射：同一批里前一个键可能刚把
+/// 输入模式切了（比如 `/` 之后紧跟着的字符），映射必须用处理那一刻的模式。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Input {
+    Key(KeyEvent),
+    Event(AppEvent),
+}
+
+impl Input {
+    pub fn resolve(self, text_input: bool) -> AppEvent {
+        match self {
+            Self::Key(key) if text_input => map_key_search(key),
+            Self::Key(key) => map_key_normal(key),
+            Self::Event(ev) => ev,
         }
-        // 纯移动要跟踪（歌名悬浮跑马灯），右键弹菜单；其余鼠标事件直接丢弃
-        Event::Mouse(mouse) => {
-            let (x, y) = (mouse.column, mouse.row);
-            match mouse.kind {
-                MouseEventKind::Moved => Ok(Some(AppEvent::MouseMove { x, y })),
-                MouseEventKind::Down(MouseButton::Left) => Ok(Some(AppEvent::MouseDown { x, y })),
-                MouseEventKind::Down(MouseButton::Right) => {
-                    Ok(Some(AppEvent::MouseRightDown { x, y }))
+    }
+}
+
+/// 只合并连续的鼠标移动或窗口缩放。输入框是否激活由事件处理时决定。
+fn coalesce(raw: Vec<Event>) -> Vec<Input> {
+    let mut out: Vec<Input> = Vec::new();
+    for event in raw {
+        match &event {
+            Event::Key(key) if key.kind == KeyEventKind::Release => {}
+            Event::Key(key) => out.push(Input::Key(*key)),
+            Event::Paste(text) => out.push(Input::Event(AppEvent::Paste(text.clone()))),
+            Event::FocusGained => out.push(Input::Event(AppEvent::FocusGained)),
+            Event::FocusLost => out.push(Input::Event(AppEvent::FocusLost)),
+            Event::Resize(..) => {
+                if out.last() != Some(&Input::Event(AppEvent::Resize)) {
+                    out.push(Input::Event(AppEvent::Resize));
                 }
-                MouseEventKind::Drag(MouseButton::Left) => Ok(Some(AppEvent::MouseDrag { x, y })),
-                MouseEventKind::Up(MouseButton::Left) => Ok(Some(AppEvent::MouseUp { x, y })),
-                MouseEventKind::ScrollDown => Ok(Some(AppEvent::MouseWheel { x, y, lines: 3 })),
-                MouseEventKind::ScrollUp => Ok(Some(AppEvent::MouseWheel { x, y, lines: -3 })),
-                _ => Ok(None),
+            }
+            // 纯移动要跟踪（歌名悬浮跑马灯），右键弹菜单；其余鼠标事件直接丢弃
+            Event::Mouse(mouse) => {
+                let (x, y) = (mouse.column, mouse.row);
+                let ev = match mouse.kind {
+                    MouseEventKind::Moved => Some(AppEvent::MouseMove { x, y }),
+                    MouseEventKind::Down(MouseButton::Left) => Some(AppEvent::MouseDown { x, y }),
+                    MouseEventKind::Down(MouseButton::Right) => {
+                        Some(AppEvent::MouseRightDown { x, y })
+                    }
+                    MouseEventKind::Drag(MouseButton::Left) => Some(AppEvent::MouseDrag { x, y }),
+                    MouseEventKind::Up(MouseButton::Left) => Some(AppEvent::MouseUp { x, y }),
+                    MouseEventKind::ScrollDown => Some(AppEvent::MouseWheel { x, y, lines: 3 }),
+                    MouseEventKind::ScrollUp => Some(AppEvent::MouseWheel { x, y, lines: -3 }),
+                    _ => None,
+                };
+                if let Some(ev) = ev {
+                    if matches!(ev, AppEvent::MouseMove { .. })
+                        && matches!(out.last(), Some(Input::Event(AppEvent::MouseMove { .. })))
+                    {
+                        out.pop();
+                    }
+                    out.push(Input::Event(ev));
+                }
             }
         }
-        _ => Ok(None),
     }
+    out
+}
+
+/// 粘贴内容转成单行输入：连续的换行/制表折成一个空格，其余控制字符丢弃，首尾去空白。
+pub fn paste_to_single_line(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut pending_space = false;
+    for c in text.chars() {
+        if matches!(c, '\n' | '\r' | '\t') {
+            pending_space = true;
+        } else if !c.is_control() {
+            if pending_space && !out.is_empty() {
+                out.push(' ');
+            }
+            pending_space = false;
+            out.push(c);
+        }
+    }
+    out.trim().to_string()
+}
+
+/// 把文本追加进输入框，总长不超过 [`INPUT_MAX_CHARS`] 个字符。返回是否有内容被截掉。
+pub fn push_input(buffer: &mut String, text: &str) -> bool {
+    let room = INPUT_MAX_CHARS.saturating_sub(buffer.chars().count());
+    buffer.extend(text.chars().take(room));
+    text.chars().count() > room
 }
 
 fn map_key_search(key: KeyEvent) -> AppEvent {
@@ -250,6 +343,110 @@ mod tests {
         assert_eq!(map_key_normal(right), AppEvent::SeekForward);
         assert_eq!(map_key_normal(left), AppEvent::SeekBack);
         assert_eq!(map_key_normal(key('n')), AppEvent::Next);
+    }
+
+    fn press(code: KeyCode) -> Event {
+        Event::Key(KeyEvent::new(code, KeyModifiers::NONE))
+    }
+
+    /// 归并后按给定输入模式映射成应用事件（测试里整批用同一个模式）。
+    fn merged(raw: Vec<Event>, text_input: bool) -> Vec<AppEvent> {
+        coalesce(raw)
+            .into_iter()
+            .map(|i| i.resolve(text_input))
+            .collect()
+    }
+
+    /// 同一批里 `/` 把模式切成搜索后，后面的键要按搜索模式映射（不能提前定死）。
+    #[test]
+    fn keys_resolve_with_the_mode_at_handling_time() {
+        let batch = coalesce(typed("/a"));
+        assert_eq!(batch.len(), 2);
+        assert_eq!(batch[0].clone().resolve(false), AppEvent::Search);
+        assert_eq!(batch[1].clone().resolve(true), AppEvent::Char('a'));
+        assert_eq!(batch[1].clone().resolve(false), AppEvent::Add);
+    }
+
+    fn typed(text: &str) -> Vec<Event> {
+        text.chars()
+            .map(|c| match c {
+                '\n' => press(KeyCode::Enter),
+                c => press(KeyCode::Char(c)),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn simultaneous_keyboard_shortcuts_keep_their_individual_actions() {
+        assert_eq!(
+            merged(typed("jkjk"), false),
+            vec![AppEvent::Down, AppEvent::Up, AppEvent::Down, AppEvent::Up]
+        );
+        assert_eq!(
+            merged(typed("三首歌\n"), true).last(),
+            Some(&AppEvent::Enter)
+        );
+        assert_eq!(
+            merged(vec![Event::Paste("qdx".into())], false),
+            vec![AppEvent::Paste("qdx".into())]
+        );
+    }
+
+    #[test]
+    fn coalesce_maps_paste_focus_resize_and_collapses_floods() {
+        use crossterm::event::MouseEvent;
+        let mv = |x| {
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Moved,
+                column: x,
+                row: 1,
+                modifiers: KeyModifiers::NONE,
+            })
+        };
+        let raw = vec![
+            Event::Paste("a\nb".into()),
+            Event::FocusLost,
+            Event::FocusGained,
+            Event::Resize(80, 24),
+            Event::Resize(81, 24),
+            mv(1),
+            mv(2),
+            mv(3),
+            Event::Key(KeyEvent::new_with_kind(
+                KeyCode::Char('q'),
+                KeyModifiers::NONE,
+                KeyEventKind::Release,
+            )),
+        ];
+        assert_eq!(
+            merged(raw, false),
+            vec![
+                AppEvent::Paste("a\nb".into()),
+                AppEvent::FocusLost,
+                AppEvent::FocusGained,
+                AppEvent::Resize,
+                AppEvent::MouseMove { x: 3, y: 1 },
+            ]
+        );
+    }
+
+    #[test]
+    fn paste_becomes_single_line() {
+        assert_eq!(paste_to_single_line("周杰伦\r\n晴天\n"), "周杰伦 晴天");
+        assert_eq!(paste_to_single_line("  a\t\tb\n\n\nc  "), "a b c");
+        assert_eq!(paste_to_single_line("a\u{1b}[31mb\u{7}"), "a[31mb");
+        assert_eq!(paste_to_single_line("\n\n"), "");
+    }
+
+    #[test]
+    fn push_input_caps_length() {
+        let mut buf = "晴".repeat(INPUT_MAX_CHARS - 2);
+        assert!(push_input(&mut buf, "abcd"));
+        assert_eq!(buf.chars().count(), INPUT_MAX_CHARS);
+        assert!(buf.ends_with("ab"));
+        let mut buf = String::new();
+        assert!(!push_input(&mut buf, "晴天"));
+        assert_eq!(buf, "晴天");
     }
 
     #[test]
