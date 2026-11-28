@@ -11,6 +11,12 @@ pub const MIXLY_SKILL: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/skills/mixly/SKILL.md"
 ));
+/// SKILL.md 引用的参考文档（JSON 字段 / 控制指令），随 skill 一起安装到 `references/`。
+pub const MIXLY_SKILL_REFERENCE: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/skills/mixly/references/agent-cli.md"
+));
+const MIXLY_SKILL_REFERENCE_NAME: &str = "agent-cli.md";
 
 /// Mixly 写入 Claude Code `~/.claude/settings.json` 的 statusLine 配置。
 /// 卸载时只有完全匹配本值才会被移除，避免删除用户后来修改的配置。
@@ -43,6 +49,10 @@ const CLAUDE_PLAY_SKILL: &str = include_str!(concat!(
 const CLAUDE_MIXLY_SKILL: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/claude-plugin/skills/mixly/SKILL.md"
+));
+const CLAUDE_MIXLY_SKILL_REFERENCE: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/claude-plugin/skills/mixly/references/agent-cli.md"
 ));
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -101,8 +111,38 @@ fn skill_file_path_from_base(base: &Path, agent: SkillAgent, scope: SkillScope) 
     root.join("skills").join("mixly").join("SKILL.md")
 }
 
+/// skill 目录下 Mixly 拥有的文件：SKILL.md + references/agent-cli.md。
+fn skill_files(skill_md: &Path) -> [(PathBuf, &'static str); 2] {
+    let dir = skill_md.parent().unwrap_or_else(|| Path::new("."));
+    [
+        (skill_md.to_path_buf(), MIXLY_SKILL),
+        (
+            dir.join("references").join(MIXLY_SKILL_REFERENCE_NAME),
+            MIXLY_SKILL_REFERENCE,
+        ),
+    ]
+}
+
+/// 任一文件存在且内容不同（用户改过）时，不加 --force 就整体拒绝，避免装/卸一半。
+fn preflight_skill_files(skill_md: &Path, force: bool, msg: &str) -> Result<()> {
+    if force {
+        return Ok(());
+    }
+    for (path, expected) in skill_files(skill_md) {
+        if path.exists() && fs::read(&path)? != expected.as_bytes() {
+            bail!("{} {msg}", path.display());
+        }
+    }
+    Ok(())
+}
+
 fn install_at(path: &Path, force: bool) -> Result<bool> {
-    install_content_at(path, MIXLY_SKILL.as_bytes(), force)
+    preflight_skill_files(path, force, "已存在且内容不同；确认覆盖请加 --force")?;
+    let mut changed = false;
+    for (file, content) in skill_files(path) {
+        changed |= install_content_at(&file, content.as_bytes(), true)?;
+    }
+    Ok(changed)
 }
 
 fn install_content_at(path: &Path, content: &[u8], force: bool) -> Result<bool> {
@@ -123,8 +163,12 @@ fn install_content_at(path: &Path, content: &[u8], force: bool) -> Result<bool> 
 }
 
 fn uninstall_at(path: &Path, force: bool) -> Result<bool> {
-    // skill 独占 skills/mixly 目录，卸载后顺带清理空目录
-    uninstall_content_at(path, MIXLY_SKILL.as_bytes(), force, true)
+    preflight_skill_files(path, force, "已被修改；确认删除请加 --force")?;
+    // skill 独占 skills/mixly 目录：先删 references/ 再删 SKILL.md，顺带清理空目录
+    let [skill, reference] = skill_files(path);
+    let mut changed = uninstall_content_at(&reference.0, reference.1.as_bytes(), true, true)?;
+    changed |= uninstall_content_at(&skill.0, skill.1.as_bytes(), true, true)?;
+    Ok(changed)
 }
 
 fn uninstall_content_at(
@@ -207,7 +251,7 @@ fn legacy_claude_plugin_dir() -> Result<PathBuf> {
     Ok(claude_home()?.join("plugins").join("mixly"))
 }
 
-fn marketplace_files(root: &Path) -> [(PathBuf, &'static str); 4] {
+fn marketplace_files(root: &Path) -> [(PathBuf, &'static str); 5] {
     [
         (
             root.join(".claude-plugin").join("marketplace.json"),
@@ -227,6 +271,15 @@ fn marketplace_files(root: &Path) -> [(PathBuf, &'static str); 4] {
                 .join("mixly")
                 .join("SKILL.md"),
             CLAUDE_MIXLY_SKILL,
+        ),
+        (
+            root.join("plugins")
+                .join("mixly")
+                .join("skills")
+                .join("mixly")
+                .join("references")
+                .join(MIXLY_SKILL_REFERENCE_NAME),
+            CLAUDE_MIXLY_SKILL_REFERENCE,
         ),
         (
             root.join("plugins")
@@ -286,6 +339,7 @@ fn remove_marketplace_at(root: &Path, force: bool) -> Result<bool> {
         }
     }
     for dir in [
+        root.join("plugins/mixly/skills/mixly/references"),
         root.join("plugins/mixly/skills/mixly"),
         root.join("plugins/mixly/skills/play"),
         root.join("plugins/mixly/skills"),
@@ -839,6 +893,11 @@ mod tests {
             fs::read_to_string(root.join("plugins/mixly/skills/mixly/SKILL.md")).unwrap(),
             MIXLY_SKILL
         );
+        assert_eq!(
+            fs::read_to_string(root.join("plugins/mixly/skills/mixly/references/agent-cli.md"))
+                .unwrap(),
+            MIXLY_SKILL_REFERENCE
+        );
         let skill = root.join("plugins/mixly/skills/play/SKILL.md");
         fs::write(&skill, "user edit").unwrap();
         assert!(stage_marketplace_at(&root, false).is_err());
@@ -849,6 +908,37 @@ mod tests {
     #[test]
     fn public_plugin_mixly_skill_matches_standalone_skill() {
         assert_eq!(CLAUDE_MIXLY_SKILL, MIXLY_SKILL);
+        assert_eq!(CLAUDE_MIXLY_SKILL_REFERENCE, MIXLY_SKILL_REFERENCE);
+        // SKILL.md 里的相对链接必须指向随 skill 分发的参考文档
+        assert!(MIXLY_SKILL.contains("references/agent-cli.md"));
+    }
+
+    #[test]
+    fn skill_reference_ships_with_install_and_uninstall() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("mixly").join("SKILL.md");
+        let reference = dir.path().join("mixly/references/agent-cli.md");
+
+        assert!(install_at(&path, false).unwrap());
+        assert_eq!(
+            fs::read_to_string(&reference).unwrap(),
+            MIXLY_SKILL_REFERENCE
+        );
+
+        // 旧版只装了 SKILL.md：补装参考文档不需要 --force
+        fs::remove_file(&reference).unwrap();
+        assert!(install_at(&path, false).unwrap());
+        assert!(reference.exists());
+
+        // 参考文档被改过：安装与卸载都需要 --force，且拒绝时不动任何文件
+        fs::write(&reference, "user edit").unwrap();
+        assert!(install_at(&path, false).is_err());
+        assert!(uninstall_at(&path, false).is_err());
+        assert!(path.exists());
+        assert!(uninstall_at(&path, true).unwrap());
+        assert!(!reference.exists());
+        assert!(!path.exists());
+        assert!(!dir.path().join("mixly").exists(), "空目录一并清理");
     }
 
     #[test]

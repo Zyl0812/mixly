@@ -127,6 +127,9 @@ pub enum Commands {
         /// 每个平台返回条数
         #[arg(long, default_value_t = 10)]
         limit: u64,
+        /// 输出 JSON：各平台 status=ok|not_logged_in|error 与歌曲 platform/id/title/artists
+        #[arg(long)]
+        json: bool,
     },
     /// 播放：平台+ID、歌名（搜索首条）、或本地歌单名
     ///
@@ -167,6 +170,9 @@ pub enum Commands {
     Parts {
         /// BV 号、av 号或视频 URL
         id: String,
+        /// 输出 JSON（每个分 P 的 id 一律带 :pN）
+        #[arg(long)]
+        json: bool,
     },
     /// 扫码登录指定平台
     Login {
@@ -198,8 +204,24 @@ pub enum Commands {
         #[arg(long)]
         json: bool,
         /// 输出 Claude Code status line（读取 COLUMNS，两行/三行自适应）
-        #[arg(long)]
+        #[arg(long, conflicts_with = "watch")]
         claude: bool,
+        /// 持续输出逐行 JSON（每行一个 NowPlaying 或 null；内容不变不重复输出），供扩展消费
+        #[arg(long)]
+        watch: bool,
+    },
+    /// 控制正在运行的播放会话（mixly play / playlist play 持有的队列）
+    ///
+    /// 示例：
+    ///   mixly control pause
+    ///   mixly control resume --json
+    ///   mixly control next
+    Control {
+        #[command(subcommand)]
+        action: ControlCmd,
+        /// 输出一行 JSON 回复（ok/code/error/paused/changed/platform/song_id/title）
+        #[arg(long, global = true)]
+        json: bool,
     },
     /// 查看 / 修改本地配置（如双平台优先侧）
     Config {
@@ -216,6 +238,26 @@ pub enum Commands {
         #[command(subcommand)]
         action: StatusLineCmd,
     },
+}
+
+#[derive(Debug, Clone, Copy, Subcommand)]
+pub enum ControlCmd {
+    /// 暂停（已暂停时重复执行无副作用）
+    Pause,
+    /// 继续播放（未暂停时重复执行无副作用）
+    Resume,
+    /// 跳到队列下一首（顺序模式到末尾时报 at_end）
+    Next,
+}
+
+impl ControlCmd {
+    pub fn to_command(self) -> crate::session::ControlCommand {
+        match self {
+            Self::Pause => crate::session::ControlCommand::Pause,
+            Self::Resume => crate::session::ControlCommand::Resume,
+            Self::Next => crate::session::ControlCommand::Next,
+        }
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -345,6 +387,9 @@ pub enum PlaylistCmd {
     Show {
         /// 歌单 ID 或名称
         id_or_name: String,
+        /// 输出 JSON（含下标与歌曲 platform/id/title/artists）
+        #[arg(long)]
+        json: bool,
     },
     /// 删除歌单
     Delete {

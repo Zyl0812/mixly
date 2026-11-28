@@ -37,6 +37,9 @@ pub struct NowPlaying {
     pub duration_secs: f64,
     pub paused: bool,
     pub lyric: Option<String>,
+    /// 发布方：`cli` | `tui`。v1 追加的可选字段，旧读取方忽略即可。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
 }
 
 impl NowPlaying {
@@ -250,6 +253,7 @@ mod tests {
             duration_secs: 269.0,
             paused: false,
             lyric: Some("从前从前，有个人爱你很久……".into()),
+            source: None,
         }
     }
 

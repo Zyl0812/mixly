@@ -156,13 +156,30 @@ mixly config show
 
 ### 播放状态栏
 
-`mixly play` 每 400ms 把当前歌曲、进度、暂停状态和歌词写入 `%APPDATA%\mixly\now-playing.json`，Claude Code 状态栏每秒读一次，不消耗模型 token。
+播放会话（`mixly play` / `playlist play`）每 400ms 把当前歌曲、进度、暂停状态和歌词写入 `%APPDATA%\mixly\config\now-playing.json`（暂停时也持续刷新），Claude Code 状态栏每秒读一次，不消耗模型 token。
 
 ```bash
 mixly status --json      # 机器可读状态（无播放时输出空）
+mixly status --watch     # 逐行 JSON 持续输出（无播放时为 null），供扩展消费
 mixly status --claude    # 渲染 Claude Code status line
 mixly statusline install # 单独安装 / 修复状态栏
 ```
+
+### 控制与 JSON 输出
+
+同一时间只有一个播放会话（CLI `play` 或 `mixly tui`），再启动会直接报错而不打断当前播放；正在播放时用 `control` 控制它：
+
+```bash
+mixly control pause            # 暂停（重复执行无副作用）
+mixly control resume           # 继续
+mixly control next             # 队列下一首
+mixly control pause --json     # 一行 JSON 回复：ok / code（no_session、at_end…）/ paused / changed
+mixly search "晴天" --json     # 各平台 status=ok|not_logged_in|error + 歌曲 platform/id/title/artists
+mixly parts BV1xx411c7mD --json
+mixly playlist show "通勤" --json
+```
+
+`--json` 时 stdout 只有 JSON，字段与退出码见 [`skills/mixly/references/agent-cli.md`](skills/mixly/references/agent-cli.md)。
 
 已有 `statusLine` 时，安装器会把 `mixly status --claude` 放到原命令前面，播放信息在上、原内容在下。原对象备份到 `~/.claude/mixly-statusline-backup.json`，卸载时精确恢复；配置被改过则默认拒绝覆盖，`--force` 也只移除 Mixly 前缀。
 
@@ -203,7 +220,7 @@ mixly tui
 
 ## Agent skill
 
-mixly 自带一份 [`skills/mixly/SKILL.md`](skills/mixly/SKILL.md)，已编译进 `mixly.exe`，装进 AI 编码助手后就能用上面那种对话方式操作播放器——背后调的还是同一个 `mixly` 命令，不碰源码。
+mixly 自带一份 [`skills/mixly/SKILL.md`](skills/mixly/SKILL.md)（附参考文档 `references/agent-cli.md`，一起安装/卸载），已编译进 `mixly.exe`，装进 AI 编码助手后就能用上面那种对话方式操作播放器——背后调的还是同一个 `mixly` 命令，不碰源码。
 
 ```powershell
 mixly skill install claude --global               # 也可换成 codex / grok / pi；用户目录，所有项目可用
@@ -219,7 +236,8 @@ Claude Code 用户走上面[安装](#安装windows-x86_64)里的公开 marketpla
 skill 里写清了规矩，所以 agent 不会瞎搞：
 
 - 只走 CLI，**不开 `mixly tui`**（交互式界面会把 agent 卡死）
-- 播放一律**后台运行**，不会前台干等一整首歌，也不会并行开多个 `play`（会抢 mpv 的 IPC 管道）
+- 播放一律**后台运行**，不会前台干等一整首歌；暂停/继续/切歌走 `mixly control`，不会并行开多个 `play`
+- 读结果一律用 `--json`，按 `platform` + `id` 原样播放和加歌单
 - 登录必须你本人扫码，不会假装已登录，也不会把 token 内容贴进对话
 - 常见故障有对应处理：拿不到播放链接 → 提示 `login` 或换平台；搜不到 → 建议 `--proxy` 或换关键词；mpv 报错 → 提示装 mpv
 

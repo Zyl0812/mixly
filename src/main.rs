@@ -6,8 +6,8 @@ use anyhow::{anyhow, bail, Context, Result};
 use clap::Parser;
 use mixly::api::{bilibili_part_song, has_explicit_page, VideoParts};
 use mixly::cli::{
-    Cli, Commands, ConfigCmd, LocalCmd, LoginPlatform, PlatformArg, PlaylistCmd, PreferArg,
-    SkillCmd, StatusLineCmd,
+    Cli, Commands, ConfigCmd, ControlCmd, LocalCmd, LoginPlatform, PlatformArg, PlaylistCmd,
+    PreferArg, SkillCmd, StatusLineCmd,
 };
 use mixly::config::{
     default_mpv_socket_path, inject_proxy_env, load_config, mask_proxy_url,
@@ -17,13 +17,19 @@ use mixly::config::{
 use mixly::fmt_hms;
 use mixly::local::{song_for_play_path, LocalLibrary};
 use mixly::lyrics::lyrics_state_from_lrc;
+use mixly::output::{PartsJson, PlatformResult, PlaylistJson, SearchJson, SearchStatus};
 use mixly::player::MpvPlayer;
+use mixly::player::PlaybackSnapshot;
 use mixly::playlist::{PlayQueue, PlaylistStore};
 use mixly::prefetch::{
     log_prefetch_fail, log_prefetch_start, prefetchable, should_prefetch, PrefetchJob,
     PrefetchedTrack,
 };
 use mixly::relay::AudioRelay;
+use mixly::session::{
+    send_control, ControlCommand, ControlReply, ControlRequest, Session, SessionConfig,
+    SessionSource,
+};
 use mixly::skill::{install_skill, skill_file_path, uninstall_skill, SkillAgent, SkillScope};
 use mixly::status::{read_now_playing, render_claude_status};
 use mixly::tui::run_tui;
@@ -37,10 +43,19 @@ fn main() {
 
     // `status` 是最轻量的命令：在网络/播放器/tracing 初始化之前处理，
     // 保证 Claude Code 每秒调用足够快。
-    if let Commands::Status { claude, .. } = &cli.command {
+    if let Commands::Status { claude, watch, .. } = &cli.command {
+        if *watch {
+            cmd_status_watch();
+            return;
+        }
         let out = cmd_status(*claude);
         print!("{out}");
         return;
+    }
+
+    // 控制指令同样轻量：只连本地控制通道，不初始化网络/播放器。
+    if let Commands::Control { action, json } = &cli.command {
+        std::process::exit(cmd_control(*action, *json));
     }
 
     if let Commands::Skill { action } = &cli.command {
@@ -132,7 +147,14 @@ async fn async_main(
             keyword,
             platform,
             limit,
-        } => cmd_search(&api, &keyword, platform, limit, prefer).await,
+            json,
+        } => {
+            if json {
+                cmd_search_json(&api, &keyword, platform, limit, prefer).await
+            } else {
+                cmd_search(&api, &keyword, platform, limit, prefer).await
+            }
+        }
         Commands::Play {
             targets,
             r#loop,
@@ -147,7 +169,7 @@ async fn async_main(
             )
             .await
         }
-        Commands::Parts { id } => cmd_parts(&api, &id).await,
+        Commands::Parts { id, json } => cmd_parts(&api, &id, json).await,
         Commands::Login { platform } => {
             let p = login_platform_to_platform(platform);
             api.login_qr(p).await
@@ -165,6 +187,7 @@ async fn async_main(
         Commands::Tui => cmd_tui(api, store, &paths, &cfg, proxy, prefer).await,
         Commands::Config { action } => cmd_config(&paths, cfg, action),
         Commands::Status { .. } => unreachable!("status handled before runtime setup"),
+        Commands::Control { .. } => unreachable!("control handled before runtime setup"),
         Commands::Skill { .. } => unreachable!("skill command handled before runtime setup"),
         Commands::Statusline { .. } => {
             unreachable!("statusline command handled before runtime setup")
@@ -199,6 +222,87 @@ fn cmd_status(claude: bool) -> String {
             Ok(json) => format!("{json}\n"),
             Err(_) => String::new(),
         }
+    }
+}
+
+/// `status --watch`：逐行输出 NowPlaying JSON（无会话时一行 `null`），内容不变不重复输出。
+/// 忽略 updated_at_ms 比较，暂停时不会每拍刷一行；stdout 关闭（消费方退出）即结束。
+fn cmd_status_watch() {
+    use std::io::Write;
+    let Ok(paths) = AppPaths::discover() else {
+        eprintln!("配置路径错误");
+        std::process::exit(1);
+    };
+    let mut last_key: Option<String> = None;
+    loop {
+        let (line, key) = match read_now_playing(&paths.now_playing) {
+            Some(np) => {
+                let line = serde_json::to_string(&np).unwrap_or_else(|_| "null".into());
+                let mut k = np;
+                k.updated_at_ms = 0;
+                (line, serde_json::to_string(&k).unwrap_or_default())
+            }
+            None => ("null".to_string(), "null".to_string()),
+        };
+        if last_key.as_deref() != Some(key.as_str()) {
+            let mut out = std::io::stdout().lock();
+            if writeln!(out, "{line}").and_then(|_| out.flush()).is_err() {
+                return;
+            }
+            last_key = Some(key);
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
+/// `control pause|resume|next`：发给当前会话；退出码 0 = ok，1 = 失败（含无会话）。
+fn cmd_control(action: ControlCmd, json: bool) -> i32 {
+    let paths = match AppPaths::discover() {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("配置路径错误: {e}");
+            return 1;
+        }
+    };
+    let rt = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("错误: {e}");
+            return 1;
+        }
+    };
+    let cmd = action.to_command();
+    let reply = rt.block_on(send_control(&SessionConfig::from_paths(&paths), cmd));
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string(&reply).unwrap_or_else(|_| "{\"ok\":false}".into())
+        );
+    } else if reply.ok {
+        let title = reply
+            .title
+            .as_deref()
+            .map(|t| format!("：{t}"))
+            .unwrap_or_default();
+        let msg = match (cmd, reply.changed) {
+            (ControlCommand::Pause, Some(false)) => format!("已是暂停状态{title}"),
+            (ControlCommand::Pause, _) => format!("已暂停{title}"),
+            (ControlCommand::Resume, Some(false)) => format!("已在播放{title}"),
+            (ControlCommand::Resume, _) => format!("已继续播放{title}"),
+            (ControlCommand::Next, _) => format!("已切到下一首{title}"),
+        };
+        println!("{msg}");
+    }
+    if reply.ok {
+        0
+    } else {
+        if !json {
+            eprintln!("错误: {}", reply.error.as_deref().unwrap_or("控制指令失败"));
+        }
+        1
     }
 }
 
@@ -480,6 +584,47 @@ async fn cmd_search(
     Ok(())
 }
 
+/// `search --json`：stdout 只输出一个 SearchJson；每个平台标明 ok / not_logged_in / error。
+/// 至少一个平台 ok（哪怕结果为空）退出码 0；全部失败退出码 1。
+async fn cmd_search_json(
+    api: &ApiClient,
+    keyword: &str,
+    platform: PlatformArg,
+    limit: u64,
+    prefer: Platform,
+) -> Result<()> {
+    let mut report = SearchJson {
+        keyword: keyword.to_string(),
+        results: Vec::new(),
+    };
+    let mut targets = Vec::new();
+    if platform.includes_local() {
+        targets.push(Platform::Local);
+    }
+    targets.extend(platform.as_online_platforms(prefer));
+    for p in targets {
+        if p == Platform::Bilibili && !api.is_logged_in(Platform::Bilibili) {
+            report.results.push(PlatformResult::failed(
+                p,
+                SearchStatus::NotLoggedIn,
+                "Bilibili 未登录，请执行 mixly login --platform bilibili",
+            ));
+            continue;
+        }
+        report
+            .results
+            .push(match api.search(p, keyword, limit).await {
+                Ok(songs) => PlatformResult::ok(p, &songs),
+                Err(e) => PlatformResult::failed(p, SearchStatus::Error, format!("{e:#}")),
+            });
+    }
+    println!("{}", serde_json::to_string(&report)?);
+    if !report.any_ok() {
+        bail!("所有平台搜索均失败");
+    }
+    Ok(())
+}
+
 async fn build_http_client() -> Result<reqwest::Client> {
     reqwest::Client::builder()
         .timeout(Duration::from_secs(60))
@@ -594,8 +739,12 @@ async fn cmd_play_resolve(
 }
 
 /// `parts` 命令：列出 B 站视频全部分 P。
-async fn cmd_parts(api: &ApiClient, id: &str) -> Result<()> {
+async fn cmd_parts(api: &ApiClient, id: &str, json: bool) -> Result<()> {
     let v = api.bilibili_parts(id).await?;
+    if json {
+        println!("{}", serde_json::to_string(&PartsJson::from(&v))?);
+        return Ok(());
+    }
     println!("「{}」 UP主：{}，共 {} P", v.title, v.author, v.parts.len());
     print_parts_list(&v);
     Ok(())
@@ -874,6 +1023,9 @@ async fn play_songs(
     if songs.is_empty() {
         bail!("没有可播放的歌曲");
     }
+    // 先取得会话归属：已有会话（CLI 或 TUI）时立即失败，不去碰 mpv 管道和状态文件。
+    let mut session = Session::open(SessionConfig::from_paths(paths), SessionSource::Cli).await?;
+    let mut control = session.take_control().context("session control receiver")?;
     let client = build_http_client().await?;
     let relay = AudioRelay::start(client.clone()).await?;
     let mut player = spawn_player(cfg).await?;
@@ -887,12 +1039,17 @@ async fn play_songs(
         PlayMode::Shuffle => println!("模式: 随机；按 Ctrl+C 停止。"),
         PlayMode::Sequential => println!("保持此进程运行；按 Ctrl+C 停止。"),
     }
+    println!("控制: mixly control pause|resume|next；状态: mixly status --json");
+
+    // Ctrl+C 走正常收尾（清理状态文件、关 mpv、释放会话锁）。
+    let ctrl_c = tokio::signal::ctrl_c();
+    tokio::pin!(ctrl_c);
 
     // 进行中的预取任务；切歌时若命中则直接用本地缓存。
     let mut prefetch_job: Option<PrefetchJob> = None;
     let mut ready_prefetch: Option<PrefetchedTrack> = None;
 
-    while let Some(mut song) = queue.current().cloned() {
+    'queue: while let Some(mut song) = queue.current().cloned() {
         // 歌单/旧条目可能缺专辑：播放前按平台补全，并回写本地歌单。
         song = api.enrich_song_metadata(&song).await;
         queue.update_current(song.clone());
@@ -930,26 +1087,40 @@ async fn play_songs(
             }
         }
 
-        let mut lyrics_state =
-            match load_into_player(api.clone(), &relay, &mut player, &song, prefetched).await {
-                Ok(state) => state,
-                Err(e) => {
-                    eprintln!("播放错误: {e:#}");
-                    if mode == PlayMode::LoopOne {
-                        break;
-                    }
-                    if !queue.advance() {
-                        break;
-                    }
-                    continue;
+        let loaded = tokio::select! {
+            r = load_into_player(api.clone(), &relay, &mut player, &song, prefetched) => r,
+            _ = &mut ctrl_c => break 'queue,
+        };
+        let mut lyrics_state = match loaded {
+            Ok(state) => state,
+            Err(e) => {
+                eprintln!("播放错误: {e:#}");
+                if mode == PlayMode::LoopOne {
+                    break;
                 }
-            };
+                if !queue.advance() {
+                    break;
+                }
+                continue;
+            }
+        };
 
         let mut saw_play = false;
         let started = std::time::Instant::now();
         let mut prefetch_started = false;
+        let mut skipped = false;
         loop {
-            tokio::time::sleep(Duration::from_millis(400)).await;
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_millis(400)) => {}
+                Some(req) = control.recv() => {
+                    if handle_play_control(req, &player, &mut queue, &song).await {
+                        skipped = true;
+                        break;
+                    }
+                    // 落到下面立即快照+发布，让 status 尽快反映暂停/继续
+                }
+                _ = &mut ctrl_c => break 'queue,
+            }
             if let Err(e) = player.ensure_alive().await {
                 warn!(error = %e, "mpv 重启失败");
                 break;
@@ -967,22 +1138,9 @@ async fn play_songs(
                         break;
                     }
 
-                    // 写入播放状态，供 `mixly status --claude` 读取
+                    // 发布播放状态（暂停时照常发布 = 保活），供 status / 扩展读取
                     lyrics_state.update_index(snap.time_pos + if snap.paused { 0.0 } else { 0.8 });
-                    let np = mixly::status::NowPlaying {
-                        version: mixly::status::NOW_PLAYING_VERSION,
-                        pid: std::process::id(),
-                        updated_at_ms: mixly::status::now_ms(),
-                        platform: song.platform.as_str().to_string(),
-                        song_id: song.id.clone(),
-                        title: song.name.clone(),
-                        artists: song.artists.clone(),
-                        position_secs: snap.time_pos,
-                        duration_secs: snap.duration,
-                        paused: snap.paused,
-                        lyric: lyrics_state.current_line().map(|s| s.to_string()),
-                    };
-                    if let Err(e) = mixly::status::write_now_playing(&paths.now_playing, &np) {
+                    if let Err(e) = session.publish(now_playing_of(&song, &snap, &lyrics_state)) {
                         warn!(error = %e, "写入播放状态失败");
                     }
 
@@ -1018,6 +1176,9 @@ async fn play_songs(
             }
         }
 
+        if skipped {
+            continue; // 控制指令已把队列移到下一首
+        }
         if !queue.advance() {
             println!("播放队列已结束。");
             break;
@@ -1032,10 +1193,79 @@ async fn play_songs(
     }
     drop(ready_prefetch.take());
 
-    // 正常退出：仅当状态文件的 pid 仍是本进程时清理
-    mixly::status::clear_now_playing(&paths.now_playing, std::process::id());
+    // 先关 mpv 再结束会话：释放锁之前管道已空出来，新会话不会撞上旧 mpv。
     let _ = player.shutdown().await;
+    session.close();
     Ok(())
+}
+
+fn now_playing_of(
+    song: &Song,
+    snap: &PlaybackSnapshot,
+    lyrics: &LyricsState,
+) -> mixly::status::NowPlaying {
+    mixly::status::NowPlaying {
+        // version / pid / updated_at_ms / source 由 Session::publish 填写
+        version: 0,
+        pid: 0,
+        updated_at_ms: 0,
+        platform: song.platform.as_str().to_string(),
+        song_id: song.id.clone(),
+        title: song.name.clone(),
+        artists: song.artists.clone(),
+        position_secs: snap.time_pos,
+        duration_secs: snap.duration,
+        paused: snap.paused,
+        lyric: lyrics.current_line().map(|s| s.to_string()),
+        source: None,
+    }
+}
+
+/// 顺序模式在最后一首时 `next` 不回绕（报 at_end）；其余模式按手动下一首。
+fn queue_skip_next(queue: &mut PlayQueue) -> bool {
+    if queue.mode == PlayMode::Sequential && queue.index + 1 >= queue.len() {
+        return false;
+    }
+    queue.next_manual()
+}
+
+/// 处理一条控制指令并回复；返回 true 表示需要切到（已移动好的）队列当前曲。
+async fn handle_play_control(
+    req: ControlRequest,
+    player: &MpvPlayer,
+    queue: &mut PlayQueue,
+    current: &Song,
+) -> bool {
+    match req.command {
+        ControlCommand::Pause | ControlCommand::Resume => {
+            let want = req.command == ControlCommand::Pause;
+            let before = player.snapshot().await.ok().map(|s| s.paused);
+            match player.set_pause(want).await {
+                Ok(()) => {
+                    let mut r = ControlReply::ok().with_song(current);
+                    r.paused = Some(want);
+                    r.changed = Some(before != Some(want));
+                    req.respond(r);
+                }
+                Err(e) => req.respond(ControlReply::err("player", format!("{e:#}"))),
+            }
+            false
+        }
+        ControlCommand::Next => {
+            if !queue_skip_next(queue) {
+                req.respond(ControlReply::err("at_end", "已是队列最后一首"));
+                return false;
+            }
+            let mut r = ControlReply::ok();
+            if let Some(next) = queue.current() {
+                r = r.with_song(next);
+            }
+            r.paused = Some(false);
+            r.changed = Some(true);
+            req.respond(r);
+            true
+        }
+    }
 }
 
 async fn load_into_player(
@@ -1090,8 +1320,12 @@ async fn cmd_playlist(
                 println!("{}  {}  （{} 首）", pl.id, pl.name, pl.songs.len());
             }
         }
-        PlaylistCmd::Show { id_or_name } => {
+        PlaylistCmd::Show { id_or_name, json } => {
             let pl = store.find(&id_or_name)?;
+            if json {
+                println!("{}", serde_json::to_string(&PlaylistJson::from(&pl))?);
+                return Ok(());
+            }
             println!("{} — {}", pl.name, pl.id);
             for (i, s) in pl.songs.iter().enumerate() {
                 println!("  {i}: {}", s.display_line());
@@ -1201,6 +1435,10 @@ async fn cmd_tui(
     proxy: ProxyDecision,
     prefer: Platform,
 ) -> Result<()> {
+    // 先取得会话归属：已有 CLI 播放会话时直接报错，避免两个 mpv 抢同一管道。
+    // ponytail: TUI 尚未发布状态 / 消费控制指令（父模块接入 src/tui 后改为把
+    // session.take_control() 与 session.publish 交给 run_tui）；此前 control 回复 not_accepting。
+    let session = Session::open(SessionConfig::from_paths(paths), SessionSource::Tui).await?;
     // 加载 settings.json `theme` 指定的主题文件，之后 TUI 全程只读
     let colors = mixly::tui::theme::load(&paths.theme_dir, &cfg.theme);
     mixly::tui::theme::init(colors);
@@ -1226,6 +1464,7 @@ async fn cmd_tui(
     if let Ok(mut p) = player.try_lock() {
         let _ = p.shutdown().await;
     }
+    session.close();
     result
 }
 

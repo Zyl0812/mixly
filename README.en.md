@@ -157,13 +157,30 @@ mixly config show
 
 ### Playback status line
 
-`mixly play` writes the current song, position, pause state and lyric to `%APPDATA%\mixly\now-playing.json` every 400ms; the Claude Code status line reads it once per second and costs no model tokens.
+The playback session (`mixly play` / `playlist play`) writes the current song, position, pause state and lyric to `%APPDATA%\mixly\config\now-playing.json` every 400ms (also while paused); the Claude Code status line reads it once per second and costs no model tokens.
 
 ```bash
 mixly status --json      # machine-readable state (empty when nothing is playing)
+mixly status --watch     # line-delimited JSON stream (null when nothing is playing) for extensions
 mixly status --claude    # render the Claude Code status line
 mixly statusline install # install / repair the status line on its own
 ```
+
+### Control and JSON output
+
+Only one playback session (CLI `play` or `mixly tui`) runs at a time; starting another fails without interrupting the current one. Control the running session with `control`:
+
+```bash
+mixly control pause            # pause (repeating it is a no-op)
+mixly control resume           # resume
+mixly control next             # next track in the queue
+mixly control pause --json     # one-line JSON reply: ok / code (no_session, at_end, …) / paused / changed
+mixly search "晴天" --json     # per-platform status=ok|not_logged_in|error + songs with platform/id/title/artists
+mixly parts BV1xx411c7mD --json
+mixly playlist show "Commute" --json
+```
+
+With `--json`, stdout carries only JSON; fields and exit codes are documented in [`skills/mixly/references/agent-cli.md`](skills/mixly/references/agent-cli.md).
 
 If a `statusLine` already exists, the installer prepends `mixly status --claude`: playback on top, the original output below. The original object is backed up to `~/.claude/mixly-statusline-backup.json` and restored exactly on uninstall; a later-edited config is protected by default, and `--force` strips only the Mixly prefix.
 
@@ -202,7 +219,7 @@ overlays; the progress bar is clickable and draggable; so are the volume cells; 
 
 ## Agent skill
 
-mixly ships [`skills/mixly/SKILL.md`](skills/mixly/SKILL.md), embedded in `mixly.exe`. Drop it into an AI coding agent and you get the conversational usage shown above — the agent runs the same `mixly` commands under the hood and never touches mixly's source.
+mixly ships [`skills/mixly/SKILL.md`](skills/mixly/SKILL.md) (plus the reference `references/agent-cli.md`, installed and removed with it), embedded in `mixly.exe`. Drop it into an AI coding agent and you get the conversational usage shown above — the agent runs the same `mixly` commands under the hood and never touches mixly's source.
 
 ```powershell
 mixly skill install claude --global               # or codex / grok / pi; user directory, all projects
@@ -218,7 +235,8 @@ Install and uninstall refuse to replace a modified file; pass `--force` only whe
 The skill spells out the guardrails, so the agent won't make a mess:
 
 - CLI only — it never launches `mixly tui` (the interactive UI would block it)
-- Playback is always backgrounded — no waiting out a whole song in the foreground, and never two `play` commands at once (they'd fight over mpv's IPC pipe)
+- Playback is always backgrounded — no waiting out a whole song in the foreground; pause/resume/skip go through `mixly control`, never a second `play`
+- Results are read with `--json`, and songs are played / added by their exact `platform` + `id`
 - Login requires *you* to scan the QR code; the agent won't pretend it's signed in, and never pastes token contents into the conversation
 - Has a recovery path for the usual failures: empty stream URL → tells you to `login` or switches platform; no search hits → suggests `--proxy` or a shorter query; mpv errors → tells you to install mpv
 
