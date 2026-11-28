@@ -115,7 +115,7 @@ pub fn render_claude_status(np: &NowPlaying, columns: usize) -> String {
             "{head}  {} {pct_text}",
             color_track(render_track(np.position_secs, np.duration_secs, track_n))
         );
-        format!("{line1}\n{lyric}")
+        format!("{line1}\n{lyric}\n")
     } else {
         // 三行：首行（必要时截断）/ 轨道+百分比 / 歌词
         let track_n = TRACK_MAX.min(columns.saturating_sub(1 + str_width(&pct_text)));
@@ -124,7 +124,7 @@ pub fn render_claude_status(np: &NowPlaying, columns: usize) -> String {
             "{} {pct_text}",
             color_track(render_track(np.position_secs, np.duration_secs, track_n))
         );
-        format!("{line1}\n{line2}\n{lyric}")
+        format!("{line1}\n{line2}\n{lyric}\n")
     }
 }
 
@@ -332,6 +332,14 @@ mod tests {
             }
         }
         out
+    }
+
+    #[test]
+    fn following_status_command_starts_on_its_own_line() {
+        for columns in [30, 120] {
+            let combined = render_claude_status(&np(), columns) + "ccstatusline";
+            assert_eq!(combined.lines().last(), Some("ccstatusline"));
+        }
     }
 
     #[test]
