@@ -272,20 +272,38 @@ pub fn inject_proxy_env(decision: &ProxyDecision) {
 }
 
 pub fn default_mpv_socket_path() -> String {
+    let dir = AppPaths::discover()
+        .map(|paths| paths.config_dir)
+        .unwrap_or_default();
+    profile_mpv_socket(&dir)
+}
+
+fn profile_mpv_socket(config_dir: &Path) -> String {
+    let profile = md5::compute(config_dir.as_os_str().as_encoded_bytes());
     #[cfg(windows)]
     {
-        r"\\.\pipe\mixly-mpv".to_string()
+        format!(r"\\.\pipe\mixly-mpv-{profile:x}")
     }
     #[cfg(not(windows))]
     {
         let tmp = std::env::var("TMPDIR").unwrap_or_else(|_| "/tmp".into());
-        format!("{tmp}/mixly-mpv.sock")
+        format!("{tmp}/mixly-mpv-{profile:x}.sock")
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_mpv_endpoint_is_stable_and_separate_per_profile() {
+        let first = Path::new("profile-a");
+        assert_eq!(profile_mpv_socket(first), profile_mpv_socket(first));
+        assert_ne!(
+            profile_mpv_socket(first),
+            profile_mpv_socket(Path::new("profile-b"))
+        );
+    }
 
     fn base_config(enabled: bool, url: &str) -> Config {
         let mut c = Config::default();

@@ -12,11 +12,11 @@ allowed-tools:
 
 # mixly 播放（Claude Code 状态栏）
 
-本插件把 `mixly play` 的进度展示到 Claude Code 底部状态栏。技能本身不做播放决策——选曲请复用 `mixly` skill 的推荐与搜索流程。
+本插件把 Mixly 当前播放会话的进度展示到 Claude Code 底部状态栏。技能本身不做播放决策——选曲请复用 `mixly` skill 的推荐与搜索流程。
 
 ## 状态栏
 
-- 播放会话（`mixly play` / `playlist play`）每 400ms 写入 `%APPDATA%\mixly\config\now-playing.json`，暂停时也持续刷新；
+- 播放会话（CLI 或 TUI）定期 写入 `%APPDATA%\mixly\config\now-playing.json`，暂停时也持续刷新；
 - Claude Code 每秒执行一次 `mixly status --claude` 读取并渲染（宽终端两行、窄终端三行，支持 `NO_COLOR`）；
 - 状态栏刷新完全本地执行，不消耗模型 token；播放器退出后 3 秒内状态自动消失。
 
@@ -48,6 +48,6 @@ mixly logout --platform bilibili             # 退出登录并删除本机凭证
 
 ## 出错时
 
-- 状态栏未配置 → 执行 `mixly statusline install`；一直空白则确认 `mixly play` 在后台运行，且 `mixly status --claude` 手动有输出。
+- 状态栏未配置 → 执行 `mixly statusline install`；一直空白则确认 CLI 或 TUI 正在播放，且 `mixly status --claude` 手动有输出。
 - 播放链接空 / 播放错误 → 让用户 `login`，或换平台/换曲。
 - 退出码非 0 → 把 stderr 关键信息摘要给用户再决定换策略。

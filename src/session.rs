@@ -8,20 +8,7 @@
 //!   `now-playing.json`（格式即 `mixly status --json` 的 NowPlaying v1）；
 //!   暂停时也要按节拍继续发布（保活），否则 3 秒后读取方会当作无播放。
 //! - **清理**：[`Session::close`]（或 Drop）只删除 pid 仍是本进程的状态文件，再释放锁。
-//! - **控制**：会话监听本地 socket（Windows 命名管道 `\\.\pipe\mixly-control`，
-//!   Unix 为配置目录下 `control.sock`），一行 JSON 请求 → 一行 JSON 回复。
-//!   会话通过 [`Session::take_control`] 拿到 [`ControlRequest`] 接收端并逐条回复；
-//!   没取接收端的会话会立即回复 `not_accepting`。
-//!
-//! TUI 接入（父模块负责 `src/tui/**`）：
-//! ```ignore
-//! let mut session = Session::open(SessionConfig::from_paths(&paths), SessionSource::Tui).await?;
-//! let control_rx = session.take_control();          // 交给事件循环
-//! // 每次快照后：session.publish(NowPlaying { .. })  // 暂停时也照常发布
-//! // 收到 req：match req.command { Pause => set_pause(true), Resume => set_pause(false),
-//! //   Next => 手动下一首 }; req.respond(ControlReply::ok(..))
-//! session.close();                                   // 退出时
-//! ```
+//! - **控制**：每个配置目录对应一个本机控制端点，CLI 与 TUI 处理相同的命令。
 
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
@@ -40,6 +27,9 @@ use tokio::time::timeout;
 use tracing::{debug, warn};
 
 use crate::config::AppPaths;
+use crate::models::{LyricsState, PlayMode, Song};
+use crate::player::{MpvPlayer, PlaybackSnapshot};
+use crate::playlist::PlayQueue;
 use crate::status::{self, NowPlaying, NOW_PLAYING_VERSION};
 
 /// 会话处理一条控制指令的上限（切歌加载期间指令会排队）。
@@ -65,14 +55,15 @@ impl SessionConfig {
     }
 }
 
-fn default_control_name(_config_dir: &Path) -> String {
+fn default_control_name(config_dir: &Path) -> String {
     #[cfg(windows)]
     {
-        r"\\.\pipe\mixly-control".to_string()
+        let profile = md5::compute(config_dir.as_os_str().as_encoded_bytes());
+        format!(r"\\.\pipe\mixly-control-{profile:x}")
     }
     #[cfg(not(windows))]
     {
-        _config_dir
+        config_dir
             .join("control.sock")
             .to_string_lossy()
             .into_owned()
@@ -198,6 +189,52 @@ pub struct ControlRequest {
 }
 
 impl ControlRequest {
+    /// 返回 true 表示队列已前进，调用方负责加载新曲目。
+    pub async fn apply(
+        self,
+        player: &MpvPlayer,
+        queue: &mut PlayQueue,
+        current: Option<&Song>,
+    ) -> bool {
+        // 加载耗时较长时，客户端可能已经收到 timeout 并重试。
+        if self.reply.is_closed() {
+            return false;
+        }
+        if self.command == ControlCommand::Next {
+            if (queue.mode == PlayMode::Sequential && queue.index + 1 >= queue.len())
+                || !queue.next_manual()
+            {
+                self.respond(ControlReply::err("at_end", "没有下一首可播放的歌曲"));
+                return false;
+            }
+            let mut reply = ControlReply::ok().with_song(queue.current().expect("advanced queue"));
+            reply.changed = Some(true);
+            reply.paused = Some(false);
+            self.respond(reply);
+            return true;
+        }
+        let Some(song) = current else {
+            self.respond(ControlReply::err(
+                "not_accepting",
+                "当前没有可控制的已加载曲目",
+            ));
+            return false;
+        };
+        let paused = self.command == ControlCommand::Pause;
+        let before = player.snapshot().await.ok().map(|s| s.paused);
+        let reply = match player.set_pause(paused).await {
+            Ok(()) => {
+                let mut reply = ControlReply::ok().with_song(song);
+                reply.changed = Some(before != Some(paused));
+                reply.paused = Some(paused);
+                reply
+            }
+            Err(e) => ControlReply::err("player", format!("{e:#}")),
+        };
+        self.respond(reply);
+        false
+    }
+
     pub fn respond(self, reply: ControlReply) {
         let _ = self.reply.send(reply);
     }
@@ -251,6 +288,8 @@ impl Session {
         let mut attempt = 0;
         let listener = loop {
             match ListenerOptions::new()
+                // shutdown 在持有会话锁时清理路径，延迟析构的旧监听器不应删除下一任的 socket。
+                .reclaim_name(false)
                 .name(local_name(&cfg.control_name)?)
                 .create_tokio()
             {
@@ -300,6 +339,29 @@ impl Session {
         np.updated_at_ms = status::now_ms();
         np.source = Some(self.source.as_str().to_string());
         status::write_now_playing(&self.cfg.now_playing, &np)
+    }
+
+    /// 将一次已加载曲目的播放器快照发布给状态栏。
+    pub fn publish_track(
+        &self,
+        song: &Song,
+        snap: &PlaybackSnapshot,
+        lyrics: &LyricsState,
+    ) -> Result<()> {
+        self.publish(NowPlaying {
+            version: NOW_PLAYING_VERSION,
+            pid: self.pid,
+            updated_at_ms: 0,
+            source: None,
+            platform: song.platform.as_str().to_owned(),
+            song_id: song.id.clone(),
+            title: song.name.clone(),
+            artists: song.artists.clone(),
+            position_secs: snap.time_pos,
+            duration_secs: snap.duration,
+            paused: snap.paused,
+            lyric: lyrics.current_line().map(str::to_owned),
+        })
     }
 
     /// 停止发布：只清理本进程写的状态（不在播放时调用，如队列结束等待下一步）。
@@ -395,10 +457,11 @@ async fn dispatch(
         command: msg.cmd,
         reply: otx,
     };
-    if tx.send(req).await.is_err() {
-        return ControlReply::err("not_accepting", "会话已停止接收控制指令");
-    }
-    match timeout(HANDLE_TIMEOUT, orx).await {
+    let deliver = async {
+        tx.send(req).await.map_err(|_| ())?;
+        orx.await.map_err(|_| ())
+    };
+    match timeout(HANDLE_TIMEOUT, deliver).await {
         Ok(Ok(r)) => r,
         Ok(Err(_)) => ControlReply::err("not_accepting", "会话未处理该指令"),
         Err(_) => ControlReply::err("timeout", "会话处理超时（可能正在切歌加载），请稍后重试"),
@@ -485,6 +548,16 @@ async fn connect(path: &str) -> Result<LocalSocketStream> {
 mod tests {
     use super::*;
     use crate::status::read_now_playing;
+
+    #[test]
+    fn control_endpoint_is_scoped_to_its_profile() {
+        let profile = Path::new("profile-a");
+        assert_eq!(default_control_name(profile), default_control_name(profile));
+        assert_ne!(
+            default_control_name(profile),
+            default_control_name(Path::new("profile-b"))
+        );
+    }
 
     fn test_cfg(dir: &Path) -> SessionConfig {
         let tag = format!("mixly-ctl-test-{}", uuid::Uuid::new_v4().simple());

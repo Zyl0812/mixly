@@ -46,10 +46,12 @@ const CLAUDE_PLAY_SKILL: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/claude-plugin/skills/play/SKILL.md"
 ));
+#[cfg(test)]
 const CLAUDE_MIXLY_SKILL: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/claude-plugin/skills/mixly/SKILL.md"
 ));
+#[cfg(test)]
 const CLAUDE_MIXLY_SKILL_REFERENCE: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/claude-plugin/skills/mixly/references/agent-cli.md"
@@ -270,7 +272,7 @@ fn marketplace_files(root: &Path) -> [(PathBuf, &'static str); 5] {
                 .join("skills")
                 .join("mixly")
                 .join("SKILL.md"),
-            CLAUDE_MIXLY_SKILL,
+            MIXLY_SKILL,
         ),
         (
             root.join("plugins")
@@ -279,7 +281,7 @@ fn marketplace_files(root: &Path) -> [(PathBuf, &'static str); 5] {
                 .join("mixly")
                 .join("references")
                 .join(MIXLY_SKILL_REFERENCE_NAME),
-            CLAUDE_MIXLY_SKILL_REFERENCE,
+            MIXLY_SKILL_REFERENCE,
         ),
         (
             root.join("plugins")

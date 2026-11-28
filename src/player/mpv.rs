@@ -90,6 +90,8 @@ impl Drop for Conn {
 pub struct MpvPlayer {
     /// 测试里接假的 IPC 服务端时没有子进程。
     child: Option<Child>,
+    #[cfg(windows)]
+    _job: Option<std::os::windows::io::OwnedHandle>,
     socket_path: String,
     mpv_path: String,
     /// Last successfully loaded URL (local relay), for crash recovery.
@@ -130,7 +132,14 @@ impl MpvPlayer {
             .spawn()
             .with_context(|| format!("spawn mpv at '{mpv_path}' (is mpv installed?)"))?;
 
+        #[cfg(windows)]
+        let job = playback_job(&child).context("绑定 mpv 到当前播放进程")?;
         let player = Self::with_child(Some(child), mpv_path, socket_path);
+        #[cfg(windows)]
+        let player = Self {
+            _job: Some(job),
+            ..player
+        };
 
         // Wait until IPC is ready.
         let mut last_err = None;
@@ -152,6 +161,8 @@ impl MpvPlayer {
     fn with_child(child: Option<Child>, mpv_path: &str, socket_path: &str) -> Self {
         Self {
             child,
+            #[cfg(windows)]
+            _job: None,
             socket_path: socket_path.to_string(),
             mpv_path: mpv_path.to_string(),
             last_url: None,
@@ -381,6 +392,43 @@ impl MpvPlayer {
     }
 }
 
+/// 所有者被强制结束时也由系统关闭 mpv，释放音频和同名管道。
+#[cfg(windows)]
+fn playback_job(child: &Child) -> std::io::Result<std::os::windows::io::OwnedHandle> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+        SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+
+    let process = child
+        .raw_handle()
+        .ok_or_else(|| std::io::Error::other("mpv exited"))?;
+    // 两个空指针创建匿名且不可继承的 job。OwnedHandle 管理唯一句柄。
+    let raw = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+    if raw.is_null() {
+        return Err(std::io::Error::last_os_error());
+    }
+    let job = unsafe { OwnedHandle::from_raw_handle(raw) };
+    let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+    info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    // info 和两个句柄在同步 Win32 调用期间均有效。
+    unsafe {
+        if SetInformationJobObject(
+            job.as_raw_handle(),
+            JobObjectExtendedLimitInformation,
+            (&raw const info).cast(),
+            std::mem::size_of_val(&info) as u32,
+        ) == 0
+            || AssignProcessToJobObject(job.as_raw_handle(), process) == 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(job)
+}
+
 async fn wait_reply(rx: oneshot::Receiver<Value>) -> Result<Value> {
     match timeout(REQUEST_TIMEOUT, rx).await {
         Ok(Ok(v)) => Ok(v),
@@ -493,6 +541,27 @@ mod tests {
                 .to_string_lossy()
                 .into_owned()
         }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    #[ignore = "requires mpv"]
+    async fn closing_owner_job_stops_mpv() {
+        let exe = std::env::var("MIXLY_MPV").unwrap_or_else(|_| "mpv".to_owned());
+        let mut player = MpvPlayer::spawn(&exe, &unique_path()).await.unwrap();
+        drop(
+            player
+                ._job
+                .take()
+                .expect("mpv was assigned to the owner's job"),
+        );
+        timeout(
+            Duration::from_secs(3),
+            player.child.as_mut().unwrap().wait(),
+        )
+        .await
+        .expect("mpv survived the owner")
+        .unwrap();
     }
 
     fn listen(path: &str) -> interprocess::local_socket::tokio::Listener {

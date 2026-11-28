@@ -156,7 +156,7 @@ mixly config show
 
 ### 播放状态栏
 
-播放会话（`mixly play` / `playlist play`）每 400ms 把当前歌曲、进度、暂停状态和歌词写入 `%APPDATA%\mixly\config\now-playing.json`（暂停时也持续刷新），Claude Code 状态栏每秒读一次，不消耗模型 token。
+从 `mixly play`、`mixly playlist play` 或 `mixly tui` 开始播放后，当前会话会定期把当前歌曲、进度、暂停状态和歌词写入 `%APPDATA%\mixly\config\now-playing.json`（暂停时也持续刷新），Claude Code 状态栏每秒读一次，不消耗模型 token。
 
 ```bash
 mixly status --json      # 机器可读状态（无播放时输出空）

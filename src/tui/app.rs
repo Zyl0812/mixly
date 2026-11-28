@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use crossterm::event::{DisableMouseCapture, EnableMouseCapture};
 use crossterm::execute;
 use crossterm::terminal::{
@@ -24,6 +24,7 @@ use crate::models::{
 use crate::player::{MpvPlayer, PlaybackSnapshot};
 use crate::playlist::{PlayQueue, PlaylistStore};
 use crate::relay::AudioRelay;
+use crate::session::{ControlRequest, Session, SessionConfig, SessionSource};
 
 /// 方案 C 里歌单是顶部标签行（Tab / [ ] 切换），不再是一个可聚焦的面板，
 /// 所以列表主体只有「当前歌单的歌」和「搜索结果」两种内容。
@@ -368,6 +369,15 @@ pub struct TuiDeps {
 }
 
 pub async fn run_tui(deps: TuiDeps) -> Result<()> {
+    let paths = AppPaths::discover()?;
+    let mut session = Session::open(SessionConfig::from_paths(&paths), SessionSource::Tui).await?;
+    run_tui_in_session(deps, &mut session).await
+}
+
+pub async fn run_tui_in_session(deps: TuiDeps, session: &mut Session) -> Result<()> {
+    let mut control = session
+        .take_control()
+        .context("TUI control receiver unavailable")?;
     enable_raw_mode()?;
     let mut stdout = std::io::stdout();
     execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
@@ -426,7 +436,7 @@ pub async fn run_tui(deps: TuiDeps) -> Result<()> {
         last_progress_at: Instant::now(),
     };
 
-    let result = run_loop(&mut terminal, &mut app, &deps).await;
+    let result = run_loop(&mut terminal, &mut app, &deps, session, &mut control).await;
 
     disable_raw_mode()?;
     execute!(
@@ -442,8 +452,12 @@ async fn run_loop(
     terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
     app: &mut App,
     deps: &TuiDeps,
+    session: &Session,
+    control: &mut tokio::sync::mpsc::Receiver<ControlRequest>,
 ) -> Result<()> {
     let mut eof_latched = false;
+    // 队列游标会在异步加载完成前移动。已交给 mpv 的曲目才用于状态栏。
+    let mut playing_song: Option<Song> = None;
     // mpv 快照节流：None = 还没快照过，立即执行一次。
     let mut last_snapshot: Option<Instant> = None;
     loop {
@@ -509,12 +523,30 @@ async fn run_loop(
             if task.is_finished() {
                 if let Ok(outcome) = task.await {
                     if outcome.generation == app.load_generation {
-                        apply_load_outcome(app, deps, outcome).await;
+                        if let Some(song) = apply_load_outcome(app, deps, outcome).await {
+                            playing_song = Some(song);
+                            eof_latched = false;
+                            last_snapshot = None;
+                        }
                     } // 世代已过期（用户又切了别的歌）：丢弃
                 }
             } else {
                 app.load_task = Some(task);
             }
+        }
+
+        if let Ok(request) = control.try_recv() {
+            let current = playing_song
+                .as_ref()
+                .filter(|_| app.load_task.is_none() && !app.snap.eof);
+            let skip = {
+                let player = deps.player.lock().await;
+                request.apply(&player, &mut app.queue, current).await
+            };
+            if skip {
+                load_current(app, deps).await?;
+            }
+            last_snapshot = None;
         }
 
         // Snapshot under lock, but NEVER call load_current while holding the player mutex
@@ -530,7 +562,16 @@ async fn run_loop(
             if let Ok(snap) = player.snapshot().await {
                 app.snap = snap;
                 app.lyrics.update_index(app.snap.time_pos);
-                let advanced = if app.snap.eof && !eof_latched {
+                if app.snap.eof {
+                    if !eof_latched {
+                        session.clear();
+                    }
+                } else if let Some(song) = &playing_song {
+                    if let Err(e) = session.publish_track(song, &app.snap, &app.lyrics) {
+                        warn!(error = %e, "发布 TUI 播放状态失败");
+                    }
+                }
+                let advanced = if app.snap.eof && !eof_latched && app.load_task.is_none() {
                     app.queue.advance()
                 } else {
                     false
@@ -1952,7 +1993,7 @@ fn handle_load_failure(
 /// 后台加载任务回来后，在拥有 deps 的事件循环上下文里把结果落到播放状态
 ///（NEVER call load_current while holding the player mutex 的约束在这里天然满足：
 /// 这段代码本来就不在任何 player 锁里跑）。
-async fn apply_load_outcome(app: &mut App, deps: &TuiDeps, outcome: LoadOutcome) {
+async fn apply_load_outcome(app: &mut App, deps: &TuiDeps, outcome: LoadOutcome) -> Option<Song> {
     let song = outcome.song.clone();
     app.queue.update_current(song.clone());
     match deps.store.backfill_album(&song) {
@@ -1971,7 +2012,7 @@ async fn apply_load_outcome(app: &mut App, deps: &TuiDeps, outcome: LoadOutcome)
         Err(e) => {
             let msg = format!("获取播放链接失败 {}: {e:#}", song.id);
             handle_load_failure(app, deps, resume_at, retries_left, msg);
-            return;
+            return None;
         }
     };
     deps.relay.set_track(track).await;
@@ -1979,11 +2020,11 @@ async fn apply_load_outcome(app: &mut App, deps: &TuiDeps, outcome: LoadOutcome)
         let mut player = deps.player.lock().await;
         if let Err(e) = player.loadfile(&deps.relay.current_url()).await {
             handle_load_failure(app, deps, resume_at, retries_left, e.to_string());
-            return;
+            return None;
         }
         if let Err(e) = player.set_pause(false).await {
             handle_load_failure(app, deps, resume_at, retries_left, e.to_string());
-            return;
+            return None;
         }
     }
 
@@ -2003,13 +2044,14 @@ async fn apply_load_outcome(app: &mut App, deps: &TuiDeps, outcome: LoadOutcome)
             let player = deps.player.lock().await;
             if let Err(e) = player.seek_absolute(resume_at).await {
                 app.error = Some(format!("卡顿重连失败: {e}"));
-                return;
+                return Some(song);
             }
         }
         app.last_progress_pos = resume_at;
         app.last_progress_at = Instant::now();
         app.status_message = format!("已重新连接，跳转到 {resume_at:.0}s");
     }
+    Some(song)
 }
 
 /// 兼容原签名的薄包装：发起后台加载，同步部分总是成功。真正的失败（拿不到播放

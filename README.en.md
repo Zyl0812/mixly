@@ -157,7 +157,7 @@ mixly config show
 
 ### Playback status line
 
-The playback session (`mixly play` / `playlist play`) writes the current song, position, pause state and lyric to `%APPDATA%\mixly\config\now-playing.json` every 400ms (also while paused); the Claude Code status line reads it once per second and costs no model tokens.
+Playback started with `mixly play`, `mixly playlist play`, or `mixly tui` publishes the current song, position, pause state and lyric to `%APPDATA%\mixly\config\now-playing.json`, including while paused. The Claude Code status line reads it once per second without using model tokens.
 
 ```bash
 mixly status --json      # machine-readable state (empty when nothing is playing)

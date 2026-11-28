@@ -19,20 +19,16 @@ use mixly::local::{song_for_play_path, LocalLibrary};
 use mixly::lyrics::lyrics_state_from_lrc;
 use mixly::output::{PartsJson, PlatformResult, PlaylistJson, SearchJson, SearchStatus};
 use mixly::player::MpvPlayer;
-use mixly::player::PlaybackSnapshot;
 use mixly::playlist::{PlayQueue, PlaylistStore};
 use mixly::prefetch::{
     log_prefetch_fail, log_prefetch_start, prefetchable, should_prefetch, PrefetchJob,
     PrefetchedTrack,
 };
 use mixly::relay::AudioRelay;
-use mixly::session::{
-    send_control, ControlCommand, ControlReply, ControlRequest, Session, SessionConfig,
-    SessionSource,
-};
+use mixly::session::{send_control, ControlCommand, Session, SessionConfig, SessionSource};
 use mixly::skill::{install_skill, skill_file_path, uninstall_skill, SkillAgent, SkillScope};
 use mixly::status::{read_now_playing, render_claude_status};
-use mixly::tui::run_tui;
+use mixly::tui::app::run_tui_in_session;
 use mixly::{ApiClient, LyricsState, Platform, PlayMode, Song};
 use tokio::sync::Mutex;
 use tracing::warn;
@@ -1113,7 +1109,7 @@ async fn play_songs(
             tokio::select! {
                 _ = tokio::time::sleep(Duration::from_millis(400)) => {}
                 Some(req) = control.recv() => {
-                    if handle_play_control(req, &player, &mut queue, &song).await {
+                    if req.apply(&player, &mut queue, Some(&song)).await {
                         skipped = true;
                         break;
                     }
@@ -1140,7 +1136,7 @@ async fn play_songs(
 
                     // 发布播放状态（暂停时照常发布 = 保活），供 status / 扩展读取
                     lyrics_state.update_index(snap.time_pos + if snap.paused { 0.0 } else { 0.8 });
-                    if let Err(e) = session.publish(now_playing_of(&song, &snap, &lyrics_state)) {
+                    if let Err(e) = session.publish_track(&song, &snap, &lyrics_state) {
                         warn!(error = %e, "写入播放状态失败");
                     }
 
@@ -1197,75 +1193,6 @@ async fn play_songs(
     let _ = player.shutdown().await;
     session.close();
     Ok(())
-}
-
-fn now_playing_of(
-    song: &Song,
-    snap: &PlaybackSnapshot,
-    lyrics: &LyricsState,
-) -> mixly::status::NowPlaying {
-    mixly::status::NowPlaying {
-        // version / pid / updated_at_ms / source 由 Session::publish 填写
-        version: 0,
-        pid: 0,
-        updated_at_ms: 0,
-        platform: song.platform.as_str().to_string(),
-        song_id: song.id.clone(),
-        title: song.name.clone(),
-        artists: song.artists.clone(),
-        position_secs: snap.time_pos,
-        duration_secs: snap.duration,
-        paused: snap.paused,
-        lyric: lyrics.current_line().map(|s| s.to_string()),
-        source: None,
-    }
-}
-
-/// 顺序模式在最后一首时 `next` 不回绕（报 at_end）；其余模式按手动下一首。
-fn queue_skip_next(queue: &mut PlayQueue) -> bool {
-    if queue.mode == PlayMode::Sequential && queue.index + 1 >= queue.len() {
-        return false;
-    }
-    queue.next_manual()
-}
-
-/// 处理一条控制指令并回复；返回 true 表示需要切到（已移动好的）队列当前曲。
-async fn handle_play_control(
-    req: ControlRequest,
-    player: &MpvPlayer,
-    queue: &mut PlayQueue,
-    current: &Song,
-) -> bool {
-    match req.command {
-        ControlCommand::Pause | ControlCommand::Resume => {
-            let want = req.command == ControlCommand::Pause;
-            let before = player.snapshot().await.ok().map(|s| s.paused);
-            match player.set_pause(want).await {
-                Ok(()) => {
-                    let mut r = ControlReply::ok().with_song(current);
-                    r.paused = Some(want);
-                    r.changed = Some(before != Some(want));
-                    req.respond(r);
-                }
-                Err(e) => req.respond(ControlReply::err("player", format!("{e:#}"))),
-            }
-            false
-        }
-        ControlCommand::Next => {
-            if !queue_skip_next(queue) {
-                req.respond(ControlReply::err("at_end", "已是队列最后一首"));
-                return false;
-            }
-            let mut r = ControlReply::ok();
-            if let Some(next) = queue.current() {
-                r = r.with_song(next);
-            }
-            r.paused = Some(false);
-            r.changed = Some(true);
-            req.respond(r);
-            true
-        }
-    }
 }
 
 async fn load_into_player(
@@ -1436,9 +1363,7 @@ async fn cmd_tui(
     prefer: Platform,
 ) -> Result<()> {
     // 先取得会话归属：已有 CLI 播放会话时直接报错，避免两个 mpv 抢同一管道。
-    // ponytail: TUI 尚未发布状态 / 消费控制指令（父模块接入 src/tui 后改为把
-    // session.take_control() 与 session.publish 交给 run_tui）；此前 control 回复 not_accepting。
-    let session = Session::open(SessionConfig::from_paths(paths), SessionSource::Tui).await?;
+    let mut session = Session::open(SessionConfig::from_paths(paths), SessionSource::Tui).await?;
     // 加载 settings.json `theme` 指定的主题文件，之后 TUI 全程只读
     let colors = mixly::tui::theme::load(&paths.theme_dir, &cfg.theme);
     mixly::tui::theme::init(colors);
@@ -1450,20 +1375,21 @@ async fn cmd_tui(
     let player = spawn_player(cfg).await?;
     let player = Arc::new(Mutex::new(player));
 
-    let result = run_tui(mixly::tui::app::TuiDeps {
-        api: Arc::new(api),
-        store,
-        relay,
-        player: player.clone(),
-        proxy,
-        prefer,
-        quality: mixly::quality_from_config(cfg),
-    })
+    let result = run_tui_in_session(
+        mixly::tui::app::TuiDeps {
+            api: Arc::new(api),
+            store,
+            relay,
+            player: player.clone(),
+            proxy,
+            prefer,
+            quality: mixly::quality_from_config(cfg),
+        },
+        &mut session,
+    )
     .await;
 
-    if let Ok(mut p) = player.try_lock() {
-        let _ = p.shutdown().await;
-    }
+    let _ = player.lock().await.shutdown().await;
     session.close();
     result
 }

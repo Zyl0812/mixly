@@ -1,6 +1,6 @@
 //! 播放状态快照与 Claude Code status line 渲染。
 //!
-//! `play` 循环每 400ms 写入 `%APPDATA%\mixly\now-playing.json`；
+//! CLI 和 TUI 播放会话将快照写入配置目录下的 `now-playing.json`；
 //! `mixly status --claude` 读取并渲染两行/三行 ANSI 文本。本模块不含任何网络或播放器初始化。
 
 use std::fs;
