@@ -1,8 +1,8 @@
 [package]
 name = "mixly"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2021"
-description = "Lightweight CLI/TUI music player for Netease Cloud Music and QQ Music"
+description = "CLI and TUI music player for Netease Cloud Music, QQ Music, Bilibili and local audio"
 license = "MIT"
 readme = "README.md"
 

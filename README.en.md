@@ -16,57 +16,56 @@
 
 <p align="center"><a href="README.md">简体中文</a> | <strong>English</strong></p>
 
-## Preview
+## What's new in 0.5.0
 
-| TUI player | Claude Code plugin and status line |
-|:---:|:---:|
-| <img src="assets/screenshots/tui.png" alt="Mixly TUI player" width="440"> | <img src="assets/screenshots/claude-plugin.png" alt="Mixly Claude Code plugin and status line" width="440"> |
+- **Start a track in the TUI and skip it from a conversation.** The CLI and TUI publish the same playback state. Use `mixly control pause`, `resume`, or `next` from another terminal to control the active queue.
+- **Select search results as they arrive.** Each platform reports its own progress. The now-playing view displays album art, and keyboard help adapts to narrow windows.
+- **A compact Claude Code music row** shows track progress and adds the current lyric when space allows. Agents can use `search --json`, `parts --json`, and `playlist show --json` to get IDs they can pass directly to playback commands.
 
-## Features
+```text
+♫ Paper Lanterns · The Quiet Hours  ━━━━━━━━━━━━────────────  02:14 / 04:29
+╰ We hung our wishes on a wire
+```
 
-- Netease Cloud Music + QQ Music + Bilibili video audio + local files, all mixable in one playlist
-- Ships an agent skill, so once installed you **just tell the AI what to play** — no commands to memorize
-- Claude Code status line with live song, progress and lyric
-- High-quality streaming via external **mpv**
-- Real proxy coverage for **API requests and audio streams** (local HTTP relay)
+Mix tracks from Netease, QQ Music, Bilibili, and local files in one playlist. Playback uses mpv. Both online API requests and audio streams use the configured proxy. [TUI player screenshot](assets/screenshots/tui.png)
 
 ## Install (Windows x86_64)
 
-**Tell Claude Code:**
+You can also ask Claude Code to install Mixly 0.5.0 from the README at https://github.com/Zyl0812/mixly and enable the music status line.
 
-> Install Mixly and the status line: <https://github.com/Zyl0812/mixly>
+Run in PowerShell 5.1 or later. Exit any running Mixly playback or TUI session before upgrading.
 
-It reads this README and [`install.ps1`](install.ps1), runs the installer, installs the plugin, configures the status line, and prompts you to run `/reload-plugins`. Every step is idempotent, so rerunning is safe.
+```powershell
+irm https://raw.githubusercontent.com/Zyl0812/mixly/v0.5.0/install.ps1 | iex
+mixly --version    # mixly 0.5.0
+mixly tui
+```
 
-**Or run the commands yourself** (in order):
+The installer verifies the release ZIP's SHA-256 and the executable's version, installs `mixly.exe` in `%LOCALAPPDATA%\Programs\mixly`, and adds the directory to your user PATH. If mpv is missing, it tries winget or Scoop. Reopen other terminals before checking `mixly --version` there.
 
-1. **Install mixly itself** (downloads `mixly.exe` and adds it to PATH)
+**Install or upgrade from a local ZIP.** Put the matching `install.ps1`, ZIP, and `.sha256` in one directory and run the following command there. The installer checks a local ZIP against its companion `.sha256` when present. Both installation methods verify the executable's version. Mixly continues to use your existing playlists, sign-in data, and themes. [Windows release assets](https://github.com/Zyl0812/mixly/releases/tag/v0.5.0)
 
-   ```powershell
-   irm https://raw.githubusercontent.com/Zyl0812/mixly/main/install.ps1 | iex
-   ```
+```powershell
+.\install.ps1 -ArchivePath .\mixly-x86_64-pc-windows-msvc.zip
+```
 
-2. **Register the plugin marketplace** (the `@mixly` in step 3 refers to this source)
+### Claude Code and other agents
 
-   ```powershell
-   claude plugin marketplace add Zyl0812/mixly --scope user
-   ```
+For the music status line, run `mixly statusline install` after installing the executable. Start playback and check the output with `mixly status --claude`. To play tracks or manage playlists through conversation, also install the Claude Code plugin.
 
-3. **Install the Claude Code plugin** (the complete `mixly` skill plus the status-line `play` skill)
+```powershell
+claude plugin marketplace add Zyl0812/mixly --scope user
+claude plugin install mixly@mixly --scope user
+```
 
-   ```powershell
-   claude plugin install mixly@mixly --scope user
-   ```
+For an existing public marketplace installation, use the following update commands. Then run `/reload-plugins` in Claude Code or restart the session.
 
-4. **Configure the status line** (writes `statusLine` into `~/.claude/settings.json`; only depends on step 1)
+```powershell
+claude plugin marketplace update mixly
+claude plugin update mixly@mixly --scope user
+```
 
-   ```powershell
-   mixly statusline install
-   ```
-
-Then run `/reload-plugins` in the current Claude Code session. If you only want the status line and not the plugin, steps 1 and 4 are enough.
-
-Codex / Grok / pi users install the skill with `mixly skill install codex --global` (or `grok` / `pi`) — see [Agent skill](#agent-skill). A pi global install also drops the now-playing extension at `~/.pi/agent/extensions/mixly-status.ts` (run `/reload` in pi; toggle with `/mixly-status`).
+For Codex, Grok, or pi, run `mixly skill install codex --global` with the appropriate agent name. To upgrade an embedded skill, repeat the original install command. If the installer reports different file contents, back up any customizations before choosing `--force`. A global pi installation also installs the playback widget. Run `/reload` in pi, then use `/mixly-status`. [Agent skill](#agent-skill)
 
 ## Usage
 
@@ -142,6 +141,7 @@ mixly playlist list                          # also: rename / delete
 **Or run the commands yourself:**
 
 ```bash
+mixly playlist create "Local"                # once, if the playlist does not exist
 mixly local import D:\Music --playlist "Local"
 mixly local list
 mixly local remove <path>                    # removes from the library, not from disk
@@ -168,6 +168,8 @@ mixly statusline install # install / repair the status line on its own
 
 The music row shows `♫` during playback and `‖` while paused. As the window narrows, the progress bar gives way first, then the artist and title shrink to preserve elapsed time. At 44 columns by 24 rows or larger, the current lyric appears on a second row during playback. Tracks of unknown length show elapsed time only. Heavy and light strokes keep the bar readable with `NO_COLOR`.
 
+If a `statusLine` already exists, the installer prepends `mixly status --claude`: playback on top, the original output below. The original object is backed up to `~/.claude/mixly-statusline-backup.json` and restored exactly on uninstall; a later-edited config is protected by default, and `--force` strips only the Mixly prefix.
+
 ### Control and JSON output
 
 Only one playback session (CLI `play` or `mixly tui`) runs at a time; starting another fails without interrupting the current one. Control the running session with `control`:
@@ -183,8 +185,6 @@ mixly playlist show "Commute" --json
 ```
 
 With `--json`, stdout carries only JSON; fields and exit codes are documented in [`skills/mixly/references/agent-cli.md`](skills/mixly/references/agent-cli.md).
-
-If a `statusLine` already exists, the installer prepends `mixly status --claude`: playback on top, the original output below. The original object is backed up to `~/.claude/mixly-statusline-backup.json` and restored exactly on uninstall; a later-edited config is protected by default, and `--force` strips only the Mixly prefix.
 
 ### TUI
 
@@ -212,6 +212,7 @@ mixly tui
 | `u` | Play queue overlay (parts of one video collapse into a tree) |
 | `v` | List view / now-playing view |
 | `i` | Login status (account / token expiry, live check for Bilibili) |
+| `s` | Settings (preferred platform, current proxy and quality) |
 | `?` / `F1` | All shortcuts (single column in narrow windows, scroll with `j` / `k` or the wheel; the "? 帮助" entry at the right end of the bottom bar is clickable too) |
 | `Esc` | Close the parts panel / leave search results / quit |
 | `q` | Quit |
@@ -256,7 +257,7 @@ Config directory (via `directories` crate):
 
 | OS | Path |
 | --- | --- |
-| Windows | `%APPDATA%\mixly\` |
+| Windows | `%APPDATA%\mixly\config\` |
 | Linux | `~/.config/mixly/` |
 | macOS | `~/Library/Application Support/mixly/` |
 

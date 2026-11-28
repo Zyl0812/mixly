@@ -21,8 +21,36 @@ jobs:
       - run: cargo clippy --all-targets --all-features --locked -- -D warnings
       - run: cargo test --all-targets --locked
       - run: cargo build --release --locked
-      - run: Compress-Archive -Path target/release/mixly.exe -DestinationPath mixly-x86_64-pc-windows-msvc.zip
+      - name: Package and smoke-test the Windows installer
+        shell: pwsh
+        run: |
+          $version = (cargo metadata --no-deps --locked --format-version 1 | ConvertFrom-Json).packages[0].version
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -cne "v$version") {
+            throw "Tag $env:GITHUB_REF_NAME does not match Cargo version $version"
+          }
+          $asset = 'mixly-x86_64-pc-windows-msvc.zip'
+          Compress-Archive -LiteralPath target/release/mixly.exe -DestinationPath $asset
+          $sha = (Get-FileHash -LiteralPath $asset -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$sha  $asset" | Set-Content -Encoding ascii -LiteralPath "$asset.sha256"
+          # Playback is covered separately. Exercise the installer without installing a media player on CI.
+          function mpv { }
+          ./install.ps1 -ArchivePath $asset
+          if ((mixly --version) -cne "mixly $version") { throw 'Installed mixly version mismatch' }
       - uses: softprops/action-gh-release@v2
+        if: github.ref_type == 'tag'
         with:
-          files: mixly-x86_64-pc-windows-msvc.zip
+          body: |
+            Windows x86_64 安装或升级：下载下方的 ZIP、同名 `.sha256` 和 `install.ps1`，放在同一目录后运行：
+
+            ```powershell
+            .\install.ps1 -ArchivePath .\mixly-x86_64-pc-windows-msvc.zip
+            mixly --version
+            ```
+
+            [中文使用说明](https://github.com/${{ github.repository }}/blob/${{ github.ref_name }}/README.md) · [English installation guide](https://github.com/${{ github.repository }}/blob/${{ github.ref_name }}/README.en.md)
+          files: |
+            install.ps1
+            mixly-x86_64-pc-windows-msvc.zip
+            mixly-x86_64-pc-windows-msvc.zip.sha256
+          fail_on_unmatched_files: true
           generate_release_notes: true

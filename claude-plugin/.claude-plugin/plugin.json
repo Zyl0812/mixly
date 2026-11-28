@@ -1,6 +1,6 @@
 {
   "name": "mixly",
-  "version": "0.4.0",
-  "description": "Mixly 音乐播放器：后台播放时在 Claude Code 底部状态栏显示歌曲、进度与歌词",
+  "version": "0.5.0",
+  "description": "通过 Mixly CLI 搜歌、管理歌单和控制当前播放，在 Claude Code 状态栏显示进度和歌词。",
   "author": { "name": "Mixly" }
 }

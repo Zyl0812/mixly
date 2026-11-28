@@ -16,57 +16,56 @@
 
 <p align="center"><strong>简体中文</strong> | <a href="README.en.md">English</a></p>
 
-## 效果展示
+## 0.5.0 新版
 
-| TUI 播放界面 | Claude Code 插件与状态栏 |
-|:---:|:---:|
-| <img src="assets/screenshots/tui.png" alt="Mixly TUI 播放界面" width="440"> | <img src="assets/screenshots/claude-plugin.png" alt="Mixly Claude Code 插件与状态栏" width="440"> |
+- **在 TUI 点播，在对话里切歌。** CLI 和 TUI 共享播放状态；另一个终端可以用 `mixly control pause`、`resume` 或 `next` 控制同一个队列。
+- **搜索先返回、先选歌。** 各平台独立显示搜索进度；播放页支持真实专辑封面，窄窗口也能打开帮助。
+- **Claude Code 音乐状态栏。** 播放时显示歌名和进度，空间充足时附一行歌词。Agent 可通过 `search --json`、`parts --json` 和 `playlist show --json` 读取可直接点播的 ID。
 
-## 特性
+```text
+♫ 晚风经过便利店 · 林屿、慢车乐队  ━━━━━━━━━━━━────────────  02:14 / 04:29
+╰ 你把零钱数了两遍
+```
 
-- 网易云音乐 + QQ 音乐 + Bilibili 视频音频 + 本地文件，可以混在同一个歌单里
-- 自带 agent skill，装好之后**用大白话让 AI 替你操作播放器**，不用记命令
-- Claude Code 状态栏实时显示歌曲、进度与歌词
-- 通过外部 **mpv** 播放，音质无损耗
-- **API 请求和音频流都真正走代理**（内置本地 HTTP 中继）
+Mixly 支持网易云、QQ 音乐、Bilibili 和本地音频混合歌单，由 mpv 播放。在线 API 请求和音频流均使用已配置的代理。[TUI 播放界面](assets/screenshots/tui.png)
 
 ## 安装（Windows x86_64）
 
-**和 Claude Code 说：**
+也可以直接对 Claude Code 说「请按 https://github.com/Zyl0812/mixly 的 README 安装 Mixly 0.5.0，并启用音乐状态栏」。
 
-> 安装 Mixly 和状态栏：<https://github.com/Zyl0812/mixly>
+在 PowerShell 5.1 或更高版本运行。升级前先退出正在运行的 Mixly 播放或 TUI 会话。
 
-它会读本 README 和 [`install.ps1`](install.ps1)，跑安装脚本、装插件、配状态栏，最后提示你 `/reload-plugins`。步骤幂等，重复执行没问题。
+```powershell
+irm https://raw.githubusercontent.com/Zyl0812/mixly/v0.5.0/install.ps1 | iex
+mixly --version    # mixly 0.5.0
+mixly tui
+```
 
-**或者手动敲命令**（按顺序执行）：
+脚本校验发布包的 SHA-256 和程序版本，将 `mixly.exe` 安装到 `%LOCALAPPDATA%\Programs\mixly` 并加入用户 PATH。找不到 mpv 时会尝试 winget 或 Scoop。已打开的其他终端可重新打开后运行 `mixly --version`。
 
-1. **安装 mixly 本体**（下载 `mixly.exe` 并加入 PATH）
+**从本地安装包升级。** 将同一版本的 `install.ps1`、ZIP 和 `.sha256` 放在同一目录，在该目录运行以下命令。本地 ZIP 有配套 `.sha256` 时会先校验，两种安装方式都会核对程序版本。已有歌单、登录信息和主题继续从原配置目录读取。[Windows 发布文件](https://github.com/Zyl0812/mixly/releases/tag/v0.5.0)
 
-   ```powershell
-   irm https://raw.githubusercontent.com/Zyl0812/mixly/main/install.ps1 | iex
-   ```
+```powershell
+.\install.ps1 -ArchivePath .\mixly-x86_64-pc-windows-msvc.zip
+```
 
-2. **注册插件市场**（第 3 步的 `@mixly` 指的就是这里注册的源）
+### Claude Code 与其他 Agent
 
-   ```powershell
-   claude plugin marketplace add Zyl0812/mixly --scope user
-   ```
+只需要音乐状态栏时，安装 Mixly 后运行 `mixly statusline install`。开始播放后可用 `mixly status --claude` 检查输出。需要通过对话点歌、整理歌单时，再安装 Claude Code 插件。
 
-3. **安装 Claude Code 插件**（含完整 `mixly` skill 和状态栏用的 `play` skill）
+```powershell
+claude plugin marketplace add Zyl0812/mixly --scope user
+claude plugin install mixly@mixly --scope user
+```
 
-   ```powershell
-   claude plugin install mixly@mixly --scope user
-   ```
+已有公开市场版插件时，用以下命令升级。完成后在 Claude Code 中执行 `/reload-plugins`，或重启会话。
 
-4. **配置状态栏**（往 `~/.claude/settings.json` 写 `statusLine`，只依赖第 1 步）
+```powershell
+claude plugin marketplace update mixly
+claude plugin update mixly@mixly --scope user
+```
 
-   ```powershell
-   mixly statusline install
-   ```
-
-最后回到当前 Claude Code 会话执行 `/reload-plugins`。只想要状态栏、不装插件的话，跑第 1 步和第 4 步就够了。
-
-Codex / Grok / pi 用户装 skill：`mixly skill install codex --global`（或 `grok` / `pi`），详见 [Agent skill](#agent-skill)。pi 全局安装还会顺带装播放状态 extension（`~/.pi/agent/extensions/mixly-status.ts`，pi 里 `/reload` 后生效，`/mixly-status` 可开关）。
+Codex、Grok 和 pi 用户可运行 `mixly skill install codex --global`，把 `codex` 换成对应名称即可。升级内嵌 Skill 时重新运行原安装命令；若提示文件内容不同，先备份个人修改，确认替换后再加 `--force`。pi 的全局安装还会部署状态组件，进入 pi 后运行 `/reload` 即可使用 `/mixly-status`。[Agent skill](#agent-skill)
 
 ## 使用
 
@@ -141,6 +140,7 @@ mixly playlist list                          # 另有 rename / delete
 **或者手动敲命令：**
 
 ```bash
+mixly playlist create "本地"                  # 首次创建，已有同名歌单时跳过
 mixly local import D:\Music --playlist "本地"
 mixly local list
 mixly local remove <路径>                    # 只出库，不删磁盘文件
@@ -167,6 +167,8 @@ mixly statusline install # 单独安装 / 修复状态栏
 
 音乐行用 `♫` 表示播放、`‖` 表示暂停。窗口变窄时先收起进度条，再缩短歌手和歌名，优先保留已播时间。窗口至少 44 列、24 行且正在播放时，当前歌词可显示在第二行。未知时长只显示已播时间，`NO_COLOR` 下可用粗细线辨认进度。
 
+已有 `statusLine` 时，安装器会把 `mixly status --claude` 放到原命令前面，播放信息在上、原内容在下。原对象备份到 `~/.claude/mixly-statusline-backup.json`，卸载时精确恢复；配置被改过则默认拒绝覆盖，`--force` 也只移除 Mixly 前缀。
+
 ### 控制与 JSON 输出
 
 同一时间只有一个播放会话（CLI `play` 或 `mixly tui`），再启动会直接报错而不打断当前播放；正在播放时用 `control` 控制它：
@@ -182,8 +184,6 @@ mixly playlist show "通勤" --json
 ```
 
 `--json` 时 stdout 只有 JSON，字段与退出码见 [`skills/mixly/references/agent-cli.md`](skills/mixly/references/agent-cli.md)。
-
-已有 `statusLine` 时，安装器会把 `mixly status --claude` 放到原命令前面，播放信息在上、原内容在下。原对象备份到 `~/.claude/mixly-statusline-backup.json`，卸载时精确恢复；配置被改过则默认拒绝覆盖，`--force` 也只移除 Mixly 前缀。
 
 ### TUI
 
@@ -257,7 +257,7 @@ skill 里写清了规矩，所以 agent 不会瞎搞：
 
 | 系统 | 路径 |
 | --- | --- |
-| Windows | `%APPDATA%\mixly\` |
+| Windows | `%APPDATA%\mixly\config\` |
 | Linux | `~/.config/mixly/` |
 | macOS | `~/Library/Application Support/mixly/` |
 

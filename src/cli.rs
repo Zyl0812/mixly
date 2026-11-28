@@ -210,7 +210,7 @@ pub enum Commands {
         #[arg(long)]
         watch: bool,
     },
-    /// 控制正在运行的播放会话（mixly play / playlist play 持有的队列）
+    /// 控制当前播放会话（mixly play、playlist play 或 tui 的队列）
     ///
     /// 示例：
     ///   mixly control pause
