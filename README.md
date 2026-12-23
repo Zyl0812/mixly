@@ -284,7 +284,7 @@ skill 里写清了规矩，所以 agent 不会瞎搞：
 
 `quality` 可选 Standard | Higher | Exhigh | Lossless，`preferred_platform` 可选 qq | netease | bilibili。
 
-`ui`（可整段省略）：`reduce_motion` 设为 `true` 可关掉歌词换行 / 切歌过渡、转圈和歌名滚动；`cover` 控制播放页专辑封面，`auto`（默认，kitty / ghostty 用图形协议，其它终端用彩色字符格）| `blocks`（强制字符格）| `kitty`（强制 kitty 图形协议）| `off`（始终显示内置 Logo）。
+`ui`（可整段省略）：`reduce_motion` 设为 `true` 可关掉歌词换行 / 切歌 / 弹窗过渡、转圈和歌名滚动；`cover` 控制播放页专辑封面，`auto`（默认，kitty / ghostty 用 kitty 图形协议；其它终端启动时会查询一次，确认支持 sixel（如 Windows Terminal 1.22 及以上）就用 sixel 显示原图，否则以及在 tmux / screen 里用彩色字符格）| `blocks`（强制字符格）| `kitty`（强制 kitty 图形协议）| `sixel`（强制 sixel，终端不支持时封面会显示异常）| `off`（始终显示内置 Logo）。
 
 TUI 主题：`theme` 字段指向配置目录下 `theme/<主题名>.theme.toml`。首次运行会自动写出 `theme/organic.theme.toml` 作为模板，复制改名后即可自定义；文件里只需覆盖想改的颜色（`[colors]` 下 14 个 `#rrggbb` 字段），其余回落到内置 organic 配色。
 

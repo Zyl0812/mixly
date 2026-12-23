@@ -1,8 +1,11 @@
 //! 播放页专辑封面：按 `Song.cover_url` 后台下载、解码、缓存，再渲染进 ratatui。
 //!
-//! 两种出图方式（ratatui 0.29 没有内建图片部件，都是在它之上自己做的）：
-//! - **字符格**（默认）：每格一个 `▀`，前景色 = 上半像素、背景色 = 下半像素，
+//! 三种出图方式：
+//! - **字符格**（兜底）：每格一个 `▀`，前景色 = 上半像素、背景色 = 下半像素，
 //!   任何支持真彩色的终端都能用，走 ratatui 正常的缓冲区 diff；
+//! - **sixel**（Windows Terminal 1.22+ 等，启动时问过终端才启用）：由 `ratatui-image`
+//!   在后台线程编码，序列整段放进左上角那一格，其余格标记为跳过。它也走缓冲区 diff：
+//!   画面稳定时不重发，换图 / 浮层打开 / 切页时那些格子必然重画，图随之被擦掉；
 //! - **kitty 图形协议**：对应格子留空，帧画完后把原图直接发给终端（见
 //!   [`CoverState::flush_graphics`]），只在检测到 kitty / ghostty 或配置强制时启用。
 //!
@@ -16,9 +19,13 @@ use std::time::Duration;
 
 use image::imageops::FilterType;
 use image::RgbImage;
-use ratatui::layout::Rect;
+use ratatui::layout::{Rect, Size};
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
+use ratatui_image::picker::cap_parser::QueryStdioOptions;
+use ratatui_image::picker::{Picker, ProtocolType};
+use ratatui_image::protocol::Protocol;
+use ratatui_image::Resize;
 use tokio::task::JoinHandle;
 use tracing::debug;
 
@@ -38,6 +45,11 @@ const THUMB_DIM: u32 = 320;
 const CACHE_CAP: usize = 8;
 /// 记住多少个失败的地址，避免同一首歌反复重试
 const FAILED_CAP: usize = 32;
+/// 最多缓存多少张编码好的 sixel（每张几百 KB；够在开关浮层、来回切歌时直接命中）
+const SIXEL_CAP: usize = 4;
+/// 启动时问终端支不支持 sixel 的等待上限。本地终端几毫秒就答复，
+/// 只有完全不应答的终端才会等满
+const QUERY_TIMEOUT_MS: i32 = 500;
 /// 封面最多占多少列（与 Logo 一致：再宽只会挤掉歌词）
 const MAX_COLS: u16 = 44;
 /// 小于这个尺寸就不画封面，交回 Logo / 纯文本
@@ -57,23 +69,55 @@ pub enum CoverMode {
     Blocks,
     /// kitty 图形协议（浮层盖在封面上时临时退回字符格）
     Kitty,
+    /// sixel（同样在浮层打开时、以及编码完成前退回字符格）
+    Sixel,
 }
 
-/// 按配置值与环境变量决定出图方式。`auto`（及任何未识别的值）只在确认是
-/// kitty / ghostty 且不在 tmux / screen 里时用图形协议，其余一律字符格。
-pub fn resolve_mode(setting: &str, env: impl Fn(&str) -> Option<String>) -> CoverMode {
+/// 按配置值、环境变量和终端应答决定出图方式。
+///
+/// `auto`（及任何未识别的值）：确认是 kitty / ghostty 就用 kitty 协议；在 tmux / screen
+/// 里一律字符格；否则用 `query` 问终端，明确答复支持 sixel 才启用，其余回落字符格。
+/// 强制 `sixel` 时终端不答复也照用，字符格尺寸取库的默认值 10×20（和 Windows Terminal
+/// 一致）。只有这两种情况才会调用 `query`。
+pub fn detect(
+    setting: &str,
+    env: impl Fn(&str) -> Option<String>,
+    query: impl FnOnce() -> Option<Picker>,
+) -> CoverState {
     match setting.trim().to_ascii_lowercase().as_str() {
-        "off" | "none" | "logo" | "false" => CoverMode::Off,
-        "blocks" | "block" | "halfblocks" => CoverMode::Blocks,
-        "kitty" => CoverMode::Kitty,
-        _ => {
-            if kitty_capable(env) {
-                CoverMode::Kitty
-            } else {
-                CoverMode::Blocks
-            }
-        }
+        "off" | "none" | "logo" | "false" => CoverState::new(CoverMode::Off),
+        "blocks" | "block" | "halfblocks" => CoverState::new(CoverMode::Blocks),
+        "kitty" => CoverState::new(CoverMode::Kitty),
+        "sixel" => CoverState::sixel(query().unwrap_or_else(Picker::halfblocks)),
+        _ if kitty_capable(&env) => CoverState::new(CoverMode::Kitty),
+        _ if multiplexed(&env) => CoverState::new(CoverMode::Blocks),
+        _ => match query() {
+            Some(p) if p.protocol_type() == ProtocolType::Sixel => CoverState::sixel(p),
+            _ => CoverState::new(CoverMode::Blocks),
+        },
     }
+}
+
+/// 问终端支不支持 sixel、一格多少像素。会直接读标准输入，所以必须在进入 raw 模式之后、
+/// 输入循环开始读事件之前调用。最多等 [`QUERY_TIMEOUT_MS`]；超时后才到的应答是普通 CSI
+/// 序列，输入层认不出就丢弃，不会变成按键。kitty 查询的应答不是 CSI，迟到会漏成一串字符，
+/// 而且这里用不上（kitty 靠环境变量识别），所以不问。
+pub fn query_terminal() -> Option<Picker> {
+    Picker::from_query_stdio_with_options(QueryStdioOptions {
+        timeout_ms: QUERY_TIMEOUT_MS,
+        blacklist_protocols: vec![ProtocolType::Kitty],
+        ..Default::default()
+    })
+    .inspect_err(|e| debug!(error = %e, "terminal graphics query failed"))
+    .ok()
+}
+
+/// 是否在终端复用器里。除了它们自己设的变量，再看一眼 `TERM`：从 tmux 里 ssh 出去时
+/// 只有 `TERM` 会带过去。
+fn multiplexed(env: impl Fn(&str) -> Option<String>) -> bool {
+    let has = |key: &str| env(key).is_some_and(|v| !v.is_empty());
+    let term = env("TERM").unwrap_or_default().to_ascii_lowercase();
+    has("TMUX") || has("STY") || term.starts_with("tmux") || term.starts_with("screen")
 }
 
 fn kitty_capable(env: impl Fn(&str) -> Option<String>) -> bool {
@@ -239,8 +283,46 @@ pub struct CoverReply {
 pub struct CoverArt {
     pub lines: Vec<Line<'static>>,
     pub width: u16,
-    /// true = 这些行只是占位空白，真正的图由图形协议画（调用方要登记 [`CoverState::set_slot`]）
+    /// true = 这些行只是占位空白，真正的图由 kitty 协议画（调用方要登记 [`CoverState::set_slot`]）
     pub graphics: bool,
+    /// 有值 = 这些行只是占位空白，调用方要把它当部件画在同一块格子上
+    pub sixel: Option<Arc<Protocol>>,
+}
+
+/// 编码好的 sixel 按 (地址, 列, 行) 查，所以迟到的旧图不会画到别的歌或别的尺寸上
+type SixelKey = (String, u16, u16);
+
+/// 一次待做的 sixel 编码。量化 + 抖动是几十毫秒的 CPU 活，要放到阻塞线程池里跑。
+pub struct SixelJob {
+    key: SixelKey,
+    image: Arc<RgbImage>,
+    picker: Picker,
+}
+
+pub struct SixelReply {
+    key: SixelKey,
+    image: Result<Protocol, String>,
+}
+
+impl SixelJob {
+    pub fn run(self) -> SixelReply {
+        let (_, cols, rows) = self.key;
+        let font = self.picker.font_size();
+        // 先自己缩到正好铺满这些格子（和字符格、kitty 一样按格子拉伸），库就不会再缩一次
+        let (w, h) = (
+            cols as u32 * font.width as u32,
+            rows as u32 * font.height as u32,
+        );
+        let scaled = image::imageops::resize(&*self.image, w, h, FilterType::CatmullRom);
+        let image = self
+            .picker
+            .new_protocol(scaled.into(), Size::new(cols, rows), Resize::Fit(None))
+            .map_err(|e| e.to_string());
+        SixelReply {
+            key: self.key,
+            image,
+        }
+    }
 }
 
 struct Pending {
@@ -249,7 +331,7 @@ struct Pending {
     task: Option<JoinHandle<()>>,
 }
 
-/// 渲染缓存的键：(地址, 可用列, 可用行, 是否图形协议)
+/// 渲染缓存的键：(地址, 列, 行, 是否留空给 kitty 协议)
 type ArtKey = (String, u16, u16, bool);
 
 pub struct CoverState {
@@ -265,6 +347,16 @@ pub struct CoverState {
     slot: Option<(String, Rect)>,
     /// 终端上实际已经放着的图
     placed: Option<(String, Rect)>,
+    /// sixel 编码器：记着一格多少像素
+    picker: Option<Picker>,
+    /// 编码好的 sixel；`None` = 编码失败过，不再重试
+    sixels: VecDeque<(SixelKey, Option<Arc<Protocol>>)>,
+    /// 本帧想画却还没编码的图（渲染时登记，帧后取走去编码）
+    sixel_wanted: Option<SixelKey>,
+    /// 有一次编码在后台跑。同一时间只跑一个：拖动窗口时尺寸连变，跑完再编最新的那个
+    sixel_busy: bool,
+    /// 终端上的 sixel 可能已被动过，需要整屏重画一次
+    sixel_stale: bool,
 }
 
 impl CoverState {
@@ -279,6 +371,20 @@ impl CoverState {
             art: None,
             slot: None,
             placed: None,
+            picker: None,
+            sixels: VecDeque::new(),
+            sixel_wanted: None,
+            sixel_busy: false,
+            sixel_stale: false,
+        }
+    }
+
+    /// sixel 出图。`picker` 带着字符格像素尺寸；协议在这里定死，不受它自己的判断影响。
+    pub fn sixel(mut picker: Picker) -> Self {
+        picker.set_protocol_type(ProtocolType::Sixel);
+        Self {
+            picker: Some(picker),
+            ..Self::new(CoverMode::Sixel)
         }
     }
 
@@ -326,8 +432,9 @@ impl CoverState {
         }
     }
 
+    /// 有封面在下载或编码（决定空闲时是否保持常规帧率，好让结果尽快上屏）。
     pub fn loading(&self) -> bool {
-        self.pending.is_some()
+        self.pending.is_some() || self.sixel_busy
     }
 
     /// 回收下载结果。代际或地址对不上（迟到的旧回复）返回 false 并丢弃。
@@ -376,34 +483,84 @@ impl CoverState {
             return None;
         }
         let url = url?;
+        let img = self.image(url)?.clone();
+        let (cols, rows) = fit_cells(img.width(), img.height(), max_w, max_h)?;
+        let blank = || -> Vec<Line<'static>> {
+            (0..rows)
+                .map(|_| Line::raw(" ".repeat(cols as usize)))
+                .collect()
+        };
+        if self.mode == CoverMode::Sixel && allow_graphics {
+            let key: SixelKey = (url.to_string(), cols, rows);
+            match self.sixels.iter().find(|(k, _)| *k == key) {
+                Some((_, Some(sixel))) => {
+                    return Some(CoverArt {
+                        lines: blank(),
+                        width: cols,
+                        graphics: false,
+                        sixel: Some(sixel.clone()),
+                    });
+                }
+                // 编码失败过：一直用字符格
+                Some((_, None)) => {}
+                // 还没编码：登记下来，编好之前先用字符格顶上
+                None => self.sixel_wanted = Some(key),
+            }
+        }
         let graphics = self.mode == CoverMode::Kitty && allow_graphics;
-        let key: ArtKey = (url.to_string(), max_w, max_h, graphics);
+        let key: ArtKey = (url.to_string(), cols, rows, graphics);
         if let Some((k, art)) = &self.art {
             if *k == key {
                 return Some(art.clone());
             }
         }
-        let img = self.image(url)?;
-        let (cols, rows) = fit_cells(img.width(), img.height(), max_w, max_h)?;
         let lines = if graphics {
-            (0..rows)
-                .map(|_| Line::raw(" ".repeat(cols as usize)))
-                .collect()
+            blank()
         } else {
-            block_lines(img, cols, rows)
+            block_lines(&img, cols, rows)
         };
         let art = CoverArt {
             lines,
             width: cols,
             graphics,
+            sixel: None,
         };
         self.art = Some((key, art.clone()));
         Some(art)
     }
 
+    /// 取走这一帧登记的编码任务；已有一个在跑时先不取，等它回来的那一帧会重新登记。
+    pub fn next_sixel_job(&mut self) -> Option<SixelJob> {
+        if self.sixel_busy {
+            return None;
+        }
+        let key = self.sixel_wanted.take()?;
+        let job = SixelJob {
+            image: self.image(&key.0)?.clone(),
+            picker: self.picker.clone()?,
+            key,
+        };
+        self.sixel_busy = true;
+        Some(job)
+    }
+
+    /// 回收编码结果。换歌或缩放后才到的也收下：它按自己的键存，不会画错地方。
+    pub fn accept_sixel(&mut self, reply: SixelReply) {
+        self.sixel_busy = false;
+        let image = reply
+            .image
+            .inspect_err(|e| debug!(error = %e, "sixel encode failed; keep blocks"))
+            .ok();
+        self.sixels.push_back((reply.key, image.map(Arc::new)));
+        while self.sixels.len() > SIXEL_CAP {
+            self.sixels.pop_front();
+        }
+    }
+
     /// 每帧开始：清掉上一帧登记的图形位置。
     pub fn begin_frame(&mut self) {
         self.slot = None;
+        self.sixel_wanted = None;
     }
 
     /// 渲染层登记：本帧 `rect` 这块格子要由图形协议画 `url` 的图。
@@ -413,13 +570,19 @@ impl CoverState {
 
     /// 终端被整屏清过（resize / 重获焦点后的重绘）：之前放的图已经没了，下一帧重发。
     pub fn invalidate_graphics(&mut self) {
+        self.sixel_stale = self.mode == CoverMode::Sixel;
         if let Some((_, rect)) = self.placed.as_mut() {
             // 下帧即使没有封面槽，也要按已登记的 ID 撤掉旧图。
             *rect = Rect::default();
         }
     }
 
-    /// 帧画完后调用：把图形协议的图同步到本帧登记的位置。位置和图都没变就什么也不发，
+    /// 画之前调用：sixel 是缓冲区的一部分，重发它要靠 ratatui 整屏重画。
+    pub fn take_full_redraw(&mut self) -> bool {
+        std::mem::take(&mut self.sixel_stale)
+    }
+
+    /// 帧画完后调用：把 kitty 协议的图同步到本帧登记的位置。位置和图都没变就什么也不发，
     /// 所以稳定画面下每帧零额外输出。
     pub fn flush_graphics(&mut self, out: &mut impl Write) -> std::io::Result<()> {
         let want = self.slot.take();
@@ -541,22 +704,125 @@ mod tests {
 
     #[test]
     fn mode_follows_setting_then_environment() {
+        let resolve_mode =
+            |setting: &str, env: fn(&str) -> Option<String>| detect(setting, env, || None).mode;
         assert_eq!(resolve_mode("off", no_env), CoverMode::Off);
         assert_eq!(resolve_mode("blocks", no_env), CoverMode::Blocks);
         assert_eq!(resolve_mode("kitty", no_env), CoverMode::Kitty);
-        // auto：普通终端（含 Windows Terminal）走字符格
+        // auto：终端没答复支持 sixel 就走字符格
         assert_eq!(resolve_mode("auto", no_env), CoverMode::Blocks);
         assert_eq!(resolve_mode("乱写的值", no_env), CoverMode::Blocks);
-        let kitty = |k: &str| (k == "KITTY_WINDOW_ID").then(|| "1".to_string());
+        let kitty: fn(&str) -> Option<String> =
+            |k| (k == "KITTY_WINDOW_ID").then(|| "1".to_string());
         assert_eq!(resolve_mode("auto", kitty), CoverMode::Kitty);
-        let ghostty = |k: &str| (k == "TERM").then(|| "xterm-ghostty".to_string());
+        let ghostty: fn(&str) -> Option<String> =
+            |k| (k == "TERM").then(|| "xterm-ghostty".to_string());
         assert_eq!(resolve_mode("auto", ghostty), CoverMode::Kitty);
         // tmux 里即使外层是 kitty 也不用图形协议
-        let in_tmux = |k: &str| match k {
+        let in_tmux: fn(&str) -> Option<String> = |k| match k {
             "KITTY_WINDOW_ID" | "TMUX" => Some("x".to_string()),
             _ => None,
         };
         assert_eq!(resolve_mode("auto", in_tmux), CoverMode::Blocks);
+    }
+
+    fn answers(protocol: ProtocolType) -> Option<Picker> {
+        let mut picker = Picker::halfblocks();
+        picker.set_protocol_type(protocol);
+        Some(picker)
+    }
+
+    /// sixel：`auto` 只认终端的明确答复；kitty / ghostty、复用器、其它强制值都不去问终端。
+    #[test]
+    fn sixel_needs_a_positive_answer_unless_forced() {
+        let mode = |setting, reply| detect(setting, no_env, || reply).mode;
+        assert_eq!(mode("auto", answers(ProtocolType::Sixel)), CoverMode::Sixel);
+        assert_eq!(
+            mode("auto", answers(ProtocolType::Halfblocks)),
+            CoverMode::Blocks
+        );
+        assert_eq!(mode("auto", None), CoverMode::Blocks, "没有应答");
+        // 强制：答复是别的协议、甚至没有答复也照用
+        assert_eq!(mode("Sixel", None), CoverMode::Sixel);
+        let forced = detect("sixel", no_env, || answers(ProtocolType::Iterm2));
+        assert_eq!(
+            forced.picker.unwrap().protocol_type(),
+            ProtocolType::Sixel,
+            "编码器也必须定成 sixel"
+        );
+
+        let never = || -> Option<Picker> { panic!("不该去问终端") };
+        for setting in ["off", "blocks", "kitty"] {
+            detect(setting, no_env, never);
+        }
+        let env = |key: &'static str, value: &'static str| {
+            move |k: &str| (k == key).then(|| value.to_string())
+        };
+        for (key, value, want) in [
+            ("KITTY_WINDOW_ID", "1", CoverMode::Kitty),
+            ("TERM", "xterm-ghostty", CoverMode::Kitty),
+            ("TMUX", "/tmp/tmux", CoverMode::Blocks),
+            ("STY", "1.pts", CoverMode::Blocks),
+            ("TERM", "tmux-256color", CoverMode::Blocks),
+            ("TERM", "screen-256color", CoverMode::Blocks),
+        ] {
+            assert_eq!(detect("auto", env(key, value), never).mode, want, "{key}");
+        }
+    }
+
+    /// 完整流程：先用字符格顶上 → 后台编码 → 出图；同时只跑一个编码；缓存命中不重编。
+    #[test]
+    fn sixel_is_encoded_off_the_ui_path_and_cached() {
+        let mut state = CoverState::sixel(Picker::halfblocks());
+        let url = "https://x/a.jpg";
+        load(&mut state, url, solid(64, 64, [1, 2, 3]));
+
+        state.begin_frame();
+        let art = state.art(Some(url), 60, 20, true).unwrap();
+        assert!(art.sixel.is_none() && art.lines[0].spans[0].content == "▀");
+        let job = state.next_sixel_job().expect("应登记编码任务");
+        assert!(state.loading(), "编码期间保持常规帧率");
+
+        // 编码还没回来时窗口缩放：不并行起第二个，等前一个回来再编最新尺寸
+        state.begin_frame();
+        state.art(Some(url), 40, 20, true).unwrap();
+        assert!(state.next_sixel_job().is_none());
+        let reply = job.run();
+        let size = reply.image.as_ref().unwrap().size();
+        assert_eq!((size.width, size.height), (40, 20), "正好铺满这些格子");
+        state.accept_sixel(reply);
+        assert!(!state.loading());
+
+        state.begin_frame();
+        let art = state.art(Some(url), 60, 20, true).unwrap();
+        assert!(art.sixel.is_some());
+        assert!(!art.graphics, "不走 kitty 的帧后发送");
+        assert!(art.lines.iter().all(|l| l.width() == 40));
+        assert!(state.next_sixel_job().is_none(), "命中缓存不重编");
+
+        // 浮层打开：退回字符格，也不为它编码
+        state.begin_frame();
+        let art = state.art(Some(url), 60, 20, false).unwrap();
+        assert!(art.sixel.is_none());
+        assert!(state.next_sixel_job().is_none());
+
+        // 编码失败：停在字符格，不反复重试
+        let key = (url.to_string(), 32, 16);
+        state.accept_sixel(SixelReply {
+            key,
+            image: Err("x".into()),
+        });
+        state.begin_frame();
+        assert!(state.art(Some(url), 32, 20, true).unwrap().sixel.is_none());
+        assert!(state.next_sixel_job().is_none());
+
+        for i in 0..SIXEL_CAP as u16 + 3 {
+            state.accept_sixel(SixelReply {
+                key: (url.to_string(), i, i),
+                image: Err("x".into()),
+            });
+        }
+        assert_eq!(state.sixels.len(), SIXEL_CAP);
     }
 
     #[test]

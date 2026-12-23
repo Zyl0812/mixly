@@ -1183,7 +1183,7 @@ fn draw_context_menu(f: &mut Frame, area: Rect, app: &App) -> Option<OverlayZone
 
 // ── 播放页 ──────────────────────────────────────────────────────────────
 
-/// 是否有浮层压在主体上（此时不能用图形协议出封面：图会盖住浮层文字）。
+/// 是否有浮层压在主体上（此时不能用图形协议或 sixel 出封面：图和浮层文字会互相覆盖）。
 fn overlay_open(app: &App) -> bool {
     app.show_help
         || app.show_login
@@ -1210,8 +1210,8 @@ fn draw_play_body(
         .cover
         .art(cover_url.as_deref(), max_w, max_h, graphics_ok);
     let app: &App = app;
-    let (art_lines, art_w, graphics) = match cover {
-        Some(art) => (art.lines, art.width, art.graphics),
+    let (art_lines, art_w, graphics, sixel) = match cover {
+        Some(art) => (art.lines, art.width, art.graphics, art.sixel),
         None => {
             let art = logo::render(max_w, max_h);
             let w = logo::art_width(&art);
@@ -1219,7 +1219,7 @@ fn draw_play_body(
                 .into_iter()
                 .map(|row| Line::from(Span::styled(row, Style::default().fg(t::ACCENT()))))
                 .collect();
-            (lines, w, false)
+            (lines, w, false, None)
         }
     };
     // 窄屏放不下「封面 + 信息块」就只留文字
@@ -1256,6 +1256,9 @@ fn draw_play_body(
         let art_rect = draw_cover(f, cols[1], art_lines, art_w);
         if graphics {
             graphics_slot = cover_url.as_deref().map(|url| (url.to_string(), art_rect));
+        }
+        if let Some(sixel) = &sixel {
+            f.render_widget(ratatui_image::Image::new(sixel), art_rect);
         }
     }
     f.render_widget(Paragraph::new(lines), cols[2]);
@@ -2650,6 +2653,77 @@ mod tests {
             String::from_utf8_lossy(&out).contains("a=d"),
             "并撤掉已放的图"
         );
+    }
+
+    /// sixel 模式：图是缓冲区里的一格。画面不变时 diff 为空（不重发），浮层打开、切到列表页
+    /// 时原来被图占住的每一格都会重画，哪怕新内容是空白——终端里的图靠这个擦掉。
+    #[test]
+    fn sixel_cover_is_sent_once_and_erased_cell_by_cell() {
+        let url = "https://example.invalid/cover.jpg";
+        let mut app = demo_app();
+        app.view = ViewMode::Play;
+        app.snap.paused = true; // 停掉顶栏转圈，让两帧完全相同
+        app.cover = CoverState::sixel(ratatui_image::picker::Picker::halfblocks());
+        set_current_cover(&mut app, Some(url));
+        load_cover(&mut app, url);
+
+        let frame = |app: &mut App| {
+            let mut term = Terminal::new(TestBackend::new(120, 34)).unwrap();
+            term.draw(|f| draw(f, app)).unwrap().buffer.clone()
+        };
+        let blocks = frame(&mut app);
+        let job = app.cover.next_sixel_job().expect("应请求编码");
+        app.cover.accept_sixel(job.run());
+
+        let shown = frame(&mut app);
+        let is_image = |c: &ratatui::buffer::Cell| c.symbol().contains("\x1bP");
+        assert_eq!(shown.content.iter().filter(|c| is_image(c)).count(), 1);
+        let sent = blocks.diff(&shown);
+        assert_eq!(sent.iter().filter(|(_, _, c)| is_image(c)).count(), 1);
+        let again = frame(&mut app);
+        assert!(shown.diff(&again).is_empty(), "画面稳定时不重发");
+
+        // 图占住的格子：左上角那格 + 被标记为跳过的其余格
+        let covered: Vec<(u16, u16)> = shown
+            .area
+            .positions()
+            .filter(|p| shown[*p].diff_option != ratatui::buffer::CellDiffOption::None)
+            .map(|p| (p.x, p.y))
+            .collect();
+        assert!(covered.len() > 400, "{}", covered.len());
+        let erased_by = |next: &Buffer| {
+            let cells: Vec<_> = shown.diff(next).iter().map(|(x, y, _)| (*x, *y)).collect();
+            covered.iter().all(|pos| {
+                cells.contains(pos)
+                    // 宽字符的续格不单独输出，由它左边那格一并覆盖
+                    || (pos.0 > 0 && next[(pos.0 - 1, pos.1)].symbol().width() > 1)
+            })
+        };
+        app.show_help = true;
+        let overlay = frame(&mut app);
+        assert!(
+            !overlay.content.iter().any(is_image),
+            "浮层打开时退回字符格"
+        );
+        assert!(erased_by(&overlay));
+        app.show_help = false;
+        assert!(frame(&mut app).content.iter().any(is_image), "关掉就恢复");
+
+        app.view = ViewMode::List;
+        assert!(erased_by(&frame(&mut app)), "切到列表页不留残影");
+        app.view = ViewMode::Play;
+        set_current_cover(&mut app, None);
+        assert!(erased_by(&frame(&mut app)), "换到没有封面的歌不留残影");
+
+        // 各种尺寸都不越界；放不下的尺寸根本不画
+        set_current_cover(&mut app, Some(url));
+        for (w, h) in [(200u16, 60u16), (80, 24), (60, 15), (40, 10), (20, 8)] {
+            render(&mut app, w, h);
+            if let Some(job) = app.cover.next_sixel_job() {
+                app.cover.accept_sixel(job.run());
+            }
+            render(&mut app, w, h);
+        }
     }
 
     /// 搜索态标签行显示各平台进度；空列表说明是还在搜还是真没有。

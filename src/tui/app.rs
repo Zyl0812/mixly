@@ -9,7 +9,7 @@ use ratatui::Terminal;
 use tokio::sync::{mpsc, Mutex};
 use tracing::warn;
 
-use super::cover::{self, CoverMode, CoverReply, CoverState};
+use super::cover::{self, CoverMode, CoverReply, CoverState, SixelReply};
 use super::events::{
     paste_to_single_line, push_input, AppEvent, Input, InputReader, INPUT_MAX_CHARS,
 };
@@ -292,6 +292,8 @@ pub enum BgMsg {
     Cover(CoverReply),
     /// 当前曲目的歌词与元数据
     Meta(SongMeta),
+    /// 编码好的 sixel 封面
+    Sixel(SixelReply),
 }
 
 /// 进行中的分 P 列表请求。
@@ -710,9 +712,12 @@ pub async fn run_tui_in_session(deps: TuiDeps, session: &mut Session) -> Result<
     app.login_qq = deps.api.is_logged_in(Platform::Qq);
     app.login_bilibili = deps.api.is_logged_in(Platform::Bilibili);
     app.reduce_motion = deps.ui.reduce_motion;
-    app.cover = CoverState::new(cover::resolve_mode(&deps.ui.cover, |k| {
-        std::env::var(k).ok()
-    }));
+    // 要读标准输入等终端应答，必须赶在 run_loop 开始读事件之前
+    app.cover = cover::detect(
+        &deps.ui.cover,
+        |k| std::env::var(k).ok(),
+        cover::query_terminal,
+    );
 
     let result = run_loop(&mut terminal, &mut app, &deps, session, &mut control).await;
 
@@ -881,8 +886,14 @@ async fn run_loop(
         app.now = Instant::now();
         note_lyric_change(app);
 
+        if app.cover.take_full_redraw() {
+            // 不用 Terminal::clear：它会先向终端查询光标位置，和输入循环抢标准输入
+            let size = terminal.size()?;
+            terminal.resize(size.into())?;
+        }
         terminal.draw(|f| ui::draw(f, app))?;
         app.cover.flush_graphics(terminal.backend_mut())?;
+        encode_cover(app);
 
         let inputs = input_reader.poll(frame_interval(app))?;
         if !inputs.is_empty() {
@@ -1359,6 +1370,7 @@ fn apply_bg(app: &mut App, msg: BgMsg) {
             app.cover.accept(reply);
         }
         BgMsg::Meta(meta) => receive_meta(app, meta),
+        BgMsg::Sixel(reply) => app.cover.accept_sixel(reply),
     }
 }
 
@@ -1510,6 +1522,16 @@ fn sync_cover(app: &mut App, client: &reqwest::Client) {
             }));
         });
         app.cover.set_pending_task(task);
+    }
+}
+
+/// 刚画的这一帧缺编码好的 sixel 就在后台编一张，编好之前画面上是字符格。
+fn encode_cover(app: &mut App) {
+    if let Some(job) = app.cover.next_sixel_job() {
+        let tx = app.bg_tx.clone();
+        tokio::task::spawn_blocking(move || {
+            let _ = tx.send(BgMsg::Sixel(job.run()));
+        });
     }
 }
 

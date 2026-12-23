@@ -1,5 +1,5 @@
 //! ConPTY 在 VT 输入模式下用虚拟键码为 0 的 UTF-16 记录转交括号粘贴。
-//! Crossterm 0.28 会忽略这些记录中的 ESC 和换行。这里解析带边界的粘贴
+//! Crossterm（0.29 仍然如此）会忽略这些记录中的 ESC 和换行。这里解析带边界的粘贴
 //! 和 VT 键鼠报告，仍将原生键鼠及普通 IME 输入交给 Crossterm。
 use std::io;
 use std::time::{Duration, Instant};
@@ -274,6 +274,23 @@ mod tests {
                 modifiers: KeyModifiers::NONE,
             }))
         );
+    }
+
+    /// 启动时问终端能力的应答若超时后才到，会走到这里：必须整段丢弃，不能变成按键。
+    #[test]
+    fn late_terminal_replies_never_become_keys() {
+        let mut reader = WindowsInput::default();
+        // Windows Terminal 1.25 的实际应答：DA1、字符格像素尺寸、设备状态
+        for reply in [
+            "\x1b[?61;4;6;7;14;21;22;23;24;28;32;42;52c",
+            "\x1b[6;20;10t",
+            "\x1b[0n",
+        ] {
+            for unit in reply.encode_utf16() {
+                assert_eq!(reader.push_unit(unit), None, "{reply:?}");
+            }
+            assert!(reader.escape.is_empty(), "整段收完，不影响后面的按键");
+        }
     }
 
     #[test]
