@@ -143,12 +143,13 @@ async fn async_main(
             keyword,
             platform,
             limit,
+            page,
             json,
         } => {
             if json {
-                cmd_search_json(&api, &keyword, platform, limit, prefer).await
+                cmd_search_json(&api, &keyword, platform, limit, page, prefer).await
             } else {
-                cmd_search(&api, &keyword, platform, limit, prefer).await
+                cmd_search(&api, &keyword, platform, limit, page, prefer).await
             }
         }
         Commands::Play {
@@ -534,6 +535,7 @@ async fn cmd_search(
     keyword: &str,
     platform: PlatformArg,
     limit: u64,
+    page: u64,
     prefer: Platform,
 ) -> Result<()> {
     if matches!(platform, PlatformArg::All) {
@@ -542,7 +544,7 @@ async fn cmd_search(
     let mut any = false;
 
     if platform.includes_local() {
-        match api.search(Platform::Local, keyword, limit).await {
+        match api.search_page(Platform::Local, keyword, limit, page).await {
             Ok(songs) => {
                 if songs.is_empty() && matches!(platform, PlatformArg::Local) {
                     println!("[local] （无结果）");
@@ -565,7 +567,7 @@ async fn cmd_search(
             eprintln!("[bilibili] Bilibili 未登录，请执行 mixly login --platform bilibili");
             continue;
         }
-        match api.search(p, keyword, limit).await {
+        match api.search_page(p, keyword, limit, page).await {
             Ok(songs) => {
                 if songs.is_empty() {
                     println!("[{p}] （无结果）");
@@ -591,6 +593,7 @@ async fn cmd_search_json(
     keyword: &str,
     platform: PlatformArg,
     limit: u64,
+    page: u64,
     prefer: Platform,
 ) -> Result<()> {
     let mut report = SearchJson {
@@ -613,7 +616,7 @@ async fn cmd_search_json(
         }
         report
             .results
-            .push(match api.search(p, keyword, limit).await {
+            .push(match api.search_page(p, keyword, limit, page).await {
                 Ok(songs) => PlatformResult::ok(p, &songs),
                 Err(e) => PlatformResult::failed(p, SearchStatus::Error, format!("{e:#}")),
             });
@@ -1248,6 +1251,34 @@ async fn cmd_playlist(
         PlaylistCmd::Create { name } => {
             let pl = store.create(&name)?;
             println!("已创建歌单「{}」id={}", pl.name, pl.id);
+        }
+        PlaylistCmd::Import { link, name, json } => {
+            let online = api.online_playlist(&link).await?;
+            let name = name
+                .as_deref()
+                .map(str::trim)
+                .filter(|n| !n.is_empty())
+                .unwrap_or(&online.name);
+            let pl = store.import(name, online.songs)?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "id": pl.id,
+                        "name": pl.name,
+                        "platform": online.platform.as_str(),
+                        "count": pl.songs.len(),
+                    })
+                );
+            } else {
+                println!(
+                    "已从{}导入「{}」（{} 首） id={}",
+                    online.platform.label_zh(),
+                    pl.name,
+                    pl.songs.len(),
+                    pl.id
+                );
+            }
         }
         PlaylistCmd::List => {
             let loaded = store.load_all()?;

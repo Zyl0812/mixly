@@ -127,6 +127,9 @@ pub enum Commands {
         /// 每个平台返回条数
         #[arg(long, default_value_t = 10)]
         limit: u64,
+        /// 第几页（从 1 开始；翻页时 --limit 保持不变）
+        #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u64).range(1..))]
+        page: u64,
         /// 输出 JSON：各平台 status=ok|not_logged_in|error 与歌曲 platform/id/title/artists
         #[arg(long)]
         json: bool,
@@ -380,6 +383,21 @@ pub enum PlaylistCmd {
     Create {
         /// 歌单名称
         name: String,
+    },
+    /// 从网易云 / QQ 音乐的分享链接导入歌单或榜单，另存为本地歌单
+    ///
+    /// 示例：
+    ///   mixly playlist import "https://music.163.com/playlist?id=24381616"
+    ///   mixly playlist import "https://y.qq.com/n/ryqq/playlist/7256912512" --name 通勤
+    Import {
+        /// 分享链接，也可以是包含链接的整段分享文案
+        link: String,
+        /// 本地歌单名（默认沿用原歌单名）
+        #[arg(long)]
+        name: Option<String>,
+        /// 输出 JSON：id / name / platform / count
+        #[arg(long)]
+        json: bool,
     },
     /// 列出本地歌单
     List,

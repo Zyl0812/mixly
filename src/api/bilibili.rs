@@ -511,25 +511,25 @@ impl BilibiliClient {
 
     // ── 搜索 ──
 
-    pub async fn search(&self, keyword: &str, limit: u64) -> Result<Vec<Song>> {
+    pub async fn search(&self, keyword: &str, limit: u64, page: u64) -> Result<Vec<Song>> {
         self.require_login().await?;
         // 搜索接口明确拒绝 WBI 签名时才刷新 key 重试一次；风控、网络和登录错误直接返回。
-        match self.search_once(keyword, limit).await {
+        match self.search_once(keyword, limit, page).await {
             Ok(songs) => Ok(songs),
             Err(e) if e.downcast_ref::<StaleWbiSignature>().is_some() => {
                 *self.wbi.lock().unwrap() = None;
-                self.search_once(keyword, limit).await
+                self.search_once(keyword, limit, page).await
             }
             Err(e) => Err(e),
         }
     }
 
-    async fn search_once(&self, keyword: &str, limit: u64) -> Result<Vec<Song>> {
+    async fn search_once(&self, keyword: &str, limit: u64, page: u64) -> Result<Vec<Song>> {
         let limit = limit.clamp(1, 50);
         let params = vec![
             ("search_type".to_string(), "video".to_string()),
             ("keyword".to_string(), keyword.to_string()),
-            ("page".to_string(), "1".to_string()),
+            ("page".to_string(), page.to_string()),
             ("page_size".to_string(), limit.to_string()),
         ];
         let signed = self.sign_params(params).await?;

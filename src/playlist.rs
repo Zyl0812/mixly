@@ -149,6 +149,21 @@ impl PlaylistStore {
         self.create_with(name, Vec::new())
     }
 
+    /// 存下导入的歌单。同名歌单已存在时加序号：按名字查找只会命中第一个，重名会找不到新的。
+    pub fn import(&self, name: &str, songs: Vec<Song>) -> Result<Playlist> {
+        let name = match name.trim() {
+            "" => "导入的歌单",
+            name => name,
+        };
+        let mut unique = name.to_string();
+        let mut n = 2;
+        while self.find(&unique).is_ok() {
+            unique = format!("{name} ({n})");
+            n += 1;
+        }
+        self.create_with(&unique, songs)
+    }
+
     /// 新建歌单并一次写入全部歌曲（导入在线歌单用，不逐首改写文件）。
     pub fn create_with(&self, name: &str, songs: Vec<Song>) -> Result<Playlist> {
         let now = now_ts();
@@ -636,6 +651,18 @@ mod tests {
         assert_eq!(locate_song(&songs, 0, &sample_song("1")), Some(0));
         assert_eq!(locate_song(&songs, 9, &sample_song("1")), Some(2));
         assert_eq!(locate_song(&songs, 0, &sample_song("9")), None);
+    }
+
+    #[test]
+    fn imported_playlist_gets_a_unique_name() {
+        let dir = tempdir().unwrap();
+        let store = PlaylistStore::new(dir.path()).unwrap();
+        for expected in ["夜里", "夜里 (2)", "夜里 (3)"] {
+            let pl = store.import(" 夜里 ", vec![sample_song("1")]).unwrap();
+            assert_eq!(pl.name, expected);
+            assert_eq!(store.find(expected).unwrap().id, pl.id);
+        }
+        assert_eq!(store.import("", vec![]).unwrap().name, "导入的歌单");
     }
 
     /// 多个写入方同时加歌，一首都不能丢。

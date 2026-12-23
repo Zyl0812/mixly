@@ -26,6 +26,14 @@ pub struct ApiClient {
     refresh_locks: RefreshLocks,
 }
 
+/// 从平台取回的歌单，尚未存到本地。
+#[derive(Debug, Clone)]
+pub struct OnlinePlaylist {
+    pub platform: Platform,
+    pub name: String,
+    pub songs: Vec<Song>,
+}
+
 struct RefreshLocks {
     netease: Mutex<()>,
     qq: Mutex<()>,
@@ -357,12 +365,26 @@ impl ApiClient {
     }
 
     pub async fn search(&self, platform: Platform, keyword: &str, limit: u64) -> Result<Vec<Song>> {
+        self.search_page(platform, keyword, limit, 1).await
+    }
+
+    /// 搜索第 `page` 页（从 1 开始）。翻页时 `limit` 必须保持不变。
+    pub async fn search_page(
+        &self,
+        platform: Platform,
+        keyword: &str,
+        limit: u64,
+        page: u64,
+    ) -> Result<Vec<Song>> {
+        let page = page.max(1);
+        let offset = (page - 1).saturating_mul(limit);
         if platform == Platform::Bilibili {
-            return self.bilibili.search(keyword, limit).await;
+            return self.bilibili.search(keyword, limit, page).await;
         }
         if platform == Platform::Local {
             let lib = crate::local::LocalLibrary::open(&self.paths)?;
-            return Ok(lib.search(keyword, limit as usize));
+            let mut hits = lib.search(keyword, offset.saturating_add(limit) as usize);
+            return Ok(hits.split_off(hits.len().min(offset as usize)));
         }
         let api_plat = Self::to_api_platform(platform)?;
         let token = self.load_token_refreshed(platform).await?;
@@ -372,6 +394,7 @@ impl ApiClient {
             .song()
             .keyword(keyword)
             .limit(limit)
+            .offset(offset)
             .platform(api_plat);
         if let Some(ref t) = token {
             req = match t {
@@ -388,6 +411,48 @@ impl ApiClient {
             .into_iter()
             .map(|s| Self::map_song(platform, s))
             .collect())
+    }
+
+    /// 按分享链接（或整段分享文案）取回一张在线歌单 / 榜单的全部歌曲。
+    pub async fn online_playlist(&self, link: &str) -> Result<OnlinePlaylist> {
+        let target = super::share_link::resolve_playlist_link(link).await?;
+        let platform = target.platform;
+        let api_plat = Self::to_api_platform(platform)?;
+        let token = self.load_token_refreshed(platform).await?;
+        let detail = self.inner.detail();
+        // 榜单与歌单是两种请求类型，登录参数只能各写一遍
+        let result = if target.toplist {
+            let req = detail.toplist().id(target.id.as_str()).platform(api_plat);
+            match &token {
+                Some(LoginToken::Netease(n)) => req.login(n).send().await,
+                Some(LoginToken::Tencent(q)) => req.login(q).send().await,
+                None => req.send().await,
+            }
+        } else {
+            let req = detail.playlist().id(target.id.as_str()).platform(api_plat);
+            match &token {
+                Some(LoginToken::Netease(n)) => req.login(n).send().await,
+                Some(LoginToken::Tencent(q)) => req.login(q).send().await,
+                None => req.send().await,
+            }
+        }
+        .map_err(|e| anyhow!("读取{}歌单 {} 失败: {e}", platform.label_zh(), target.id))?;
+        if result.songs.is_empty() {
+            bail!(
+                "{}歌单 {} 是空的，或者没有权限查看",
+                platform.label_zh(),
+                target.id
+            );
+        }
+        Ok(OnlinePlaylist {
+            platform,
+            name: result.name,
+            songs: result
+                .songs
+                .into_iter()
+                .map(|s| Self::map_song(platform, s))
+                .collect(),
+        })
     }
 
     /// 按平台拉取单曲详情（歌名 / 歌手 / 专辑 / 封面）。平台与 id 必须匹配，不会跨平台查。
