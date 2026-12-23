@@ -10,8 +10,10 @@ use ratatui::style::Color;
 
 /// 歌词换行过渡时长
 pub const LYRIC_ANIM: Duration = Duration::from_millis(260);
-/// 切曲后歌名淡入时长
+/// 切曲后曲目信息扫入时长
 pub const SONG_ANIM: Duration = Duration::from_millis(360);
+/// 浮层打开时的淡入时长
+pub const OVERLAY_ANIM: Duration = Duration::from_millis(260);
 
 /// 动效进行中时的帧间隔（约 25 帧/秒，只在上面那几百毫秒里用）
 pub const FRAME_ANIM: Duration = Duration::from_millis(40);

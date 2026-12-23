@@ -430,8 +430,10 @@ pub struct App {
     pub lyric_anim: Option<LyricAnim>,
     /// 上一帧的当前歌词行，用来发现换行
     pub lyric_seen: Option<usize>,
-    /// 切曲过渡的起点（歌名淡入）
+    /// 切曲过渡的起点（曲目信息扫入）
     pub song_anim: Option<Instant>,
+    /// 浮层打开过渡：哪个浮层、从何时起
+    pub overlay_anim: Option<(OverlayKind, Instant)>,
     /// 专辑封面的下载 / 缓存 / 出图状态
     pub cover: CoverState,
 }
@@ -510,6 +512,7 @@ impl App {
             lyric_anim: None,
             lyric_seen: None,
             song_anim: None,
+            overlay_anim: None,
             cover: CoverState::new(CoverMode::Off),
         }
     }
@@ -548,9 +551,29 @@ impl App {
         motion::progress(self.song_anim, self.now, motion::SONG_ANIM)
     }
 
+    /// 浮层打开过渡的进度，以及是哪个浮层。
+    pub fn overlay_progress(&self) -> Option<(OverlayKind, f32)> {
+        let (kind, at) = self.overlay_anim?;
+        motion::progress(Some(at), self.now, motion::OVERLAY_ANIM).map(|p| (kind, p))
+    }
+
     /// 此刻是否有短动效在跑（决定要不要临时提高帧率）。
     pub fn animating(&self) -> bool {
-        self.lyric_progress().is_some() || self.song_progress().is_some()
+        self.lyric_progress().is_some()
+            || self.song_progress().is_some()
+            || self.overlay_progress().is_some()
+    }
+
+    /// 渲染层画完浮层后调用：和上一帧相比有新打开的浮层，就从最上面那个开始一次过渡。
+    pub fn note_overlays(&mut self, drawn: &[OverlayZone]) {
+        let opened = drawn
+            .iter()
+            .rev()
+            .map(|z| z.kind)
+            .find(|kind| self.hits.overlays.iter().all(|z| z.kind != *kind));
+        if let Some(kind) = opened {
+            self.overlay_anim = self.motion_enabled().then_some((kind, self.now));
+        }
     }
 
     /// 当前主列表选中的歌（搜索结果或歌单条目）。
@@ -622,6 +645,9 @@ fn note_lyric_change(app: &mut App) {
     }
     if app.song_progress().is_none() {
         app.song_anim = None;
+    }
+    if app.overlay_progress().is_none() {
+        app.overlay_anim = None;
     }
 }
 
@@ -933,6 +959,9 @@ async fn handle_event(app: &mut App, deps: &TuiDeps, input: Input) -> Flow {
             // 悬浮与拖拽态都依赖持续的鼠标事件，失焦后收不到，直接清掉
             app.mouse = None;
             app.drag_seek = None;
+            // 过渡做到一半失焦：直接到位，不在后台接着放
+            app.song_anim = None;
+            app.overlay_anim = None;
             return Flow::Continue;
         }
         AppEvent::Resize => {
@@ -2613,6 +2642,54 @@ mod tests {
         app.lyrics.current_index = Some(1);
         note_lyric_change(&mut app);
         assert!(app.lyric_anim.is_none());
+    }
+
+    /// 浮层打开：只在新出现的那一刻启动一次，期间高帧率，结束立刻回落；关闭不启动。
+    #[test]
+    fn overlay_transition_runs_once_and_frame_rate_falls_back() {
+        let zone = |kind| OverlayZone {
+            kind,
+            rect: Rect::new(2, 2, 20, 6),
+            rows: None,
+        };
+        let mut app = bare_app();
+        app.now = app.started + Duration::from_secs(5);
+        assert_eq!(frame_interval(&app), motion::FRAME_IDLE);
+
+        let help = vec![zone(OverlayKind::Help)];
+        app.note_overlays(&help);
+        app.hits.overlays = help.clone();
+        assert_eq!(app.overlay_progress(), Some((OverlayKind::Help, 0.0)));
+        assert_eq!(frame_interval(&app), motion::FRAME_ANIM);
+
+        // 一直开着不会重放
+        app.now += motion::OVERLAY_ANIM;
+        app.note_overlays(&help);
+        note_lyric_change(&mut app);
+        assert!(app.overlay_anim.is_none(), "过渡结束即清除");
+        assert_eq!(frame_interval(&app), motion::FRAME_IDLE);
+
+        // 上面再叠一个：只有新的那个做过渡；随后关掉它不触发
+        let both = vec![zone(OverlayKind::Help), zone(OverlayKind::ContextMenu)];
+        app.note_overlays(&both);
+        app.hits.overlays = both;
+        assert_eq!(
+            app.overlay_anim.map(|a| a.0),
+            Some(OverlayKind::ContextMenu)
+        );
+        app.overlay_anim = None;
+        app.note_overlays(&help);
+        app.hits.overlays = help;
+        assert!(app.overlay_anim.is_none());
+
+        // 减少动态效果 / 失焦：不启动
+        for (reduce, focused) in [(true, true), (false, false)] {
+            app.reduce_motion = reduce;
+            app.focused = focused;
+            app.note_overlays(&[zone(OverlayKind::Settings)]);
+            assert!(app.overlay_anim.is_none());
+            assert_eq!(frame_interval(&app), motion::FRAME_IDLE);
+        }
     }
 
     /// 减少动态效果：不启动任何过渡，也不为转圈提帧。

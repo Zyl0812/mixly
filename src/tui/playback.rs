@@ -174,7 +174,7 @@ pub(super) fn start_load(app: &mut App, deps: &TuiDeps, options: LoadOptions) {
     if !options.reconnect {
         // 新歌从头开始滚动歌名
         app.marquee_epoch = Instant::now();
-        // 切曲：歌名做一次短淡入（减少动态效果 / 失焦时不做）
+        // 切曲：曲目信息做一次短扫入（减少动态效果 / 失焦时不做）
         app.song_anim = app.motion_enabled().then(Instant::now);
     }
     let prefetched = app.prefetch.take(&song);

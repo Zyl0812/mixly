@@ -42,7 +42,7 @@ impl Default for Config {
 /// TUI 观感配置。全部字段可省略，缺省即「动效开 + 封面自动」。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct UiConfig {
-    /// 减少动态效果：关掉歌词/切曲过渡、转圈与跑马灯，界面只在状态变化时更新
+    /// 减少动态效果：关掉歌词/切曲/浮层过渡、转圈与跑马灯，界面只在状态变化时更新
     #[serde(default)]
     pub reduce_motion: bool,
     /// 播放页专辑封面：auto（默认，按终端能力选）| blocks（半块字符格）|

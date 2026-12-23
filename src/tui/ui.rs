@@ -31,6 +31,7 @@ use super::app::{
     menu_actions, App, HitZones, InputMode, MenuAction, OverlayKind, OverlayZone, RowZone,
     SearchTab, ViewMode,
 };
+use super::fx;
 use super::logo;
 use super::motion;
 use super::search::SourceStatus;
@@ -132,6 +133,12 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     }
     // 右键菜单永远最顶层
     hits.overlays.extend(draw_context_menu(f, area, app));
+    app.note_overlays(&hits.overlays);
+    if let Some((kind, progress)) = app.overlay_progress() {
+        if let Some(zone) = hits.overlays.iter().find(|z| z.kind == kind) {
+            fx::overlay_open(progress, zone.rect, t::BG(), f.buffer_mut());
+        }
+    }
     app.hits = hits;
 }
 
@@ -1262,6 +1269,20 @@ fn draw_play_body(
         }
     }
     f.render_widget(Paragraph::new(lines), cols[2]);
+    if let Some(progress) = app.song_progress() {
+        // 只扫歌名 / 歌手 / 专辑三行，不碰左边的封面和下面的进度、歌词
+        let meta = Rect {
+            y: cols[2].y + zones.name_line as u16,
+            height: 3,
+            ..cols[2]
+        };
+        fx::track_change(
+            progress,
+            meta.intersection(cols[2]),
+            t::BG(),
+            f.buffer_mut(),
+        );
+    }
     // 和渲染共用 cols[2] 原点 + 行内偏移，命中区不会和显示错位
     hits.progress_bar = Some(Rect {
         x: cols[2].x + progress_bar_col(app.snap.time_pos),
@@ -1312,13 +1333,8 @@ fn draw_cover(f: &mut Frame, area: Rect, art: Vec<Line<'static>>, art_w: u16) ->
     }
 }
 
-/// 歌名样式：切曲后的短时间内从浅色淡入到正文色（局部、一次性）。
-fn song_name_style(app: &App) -> Style {
-    let fg = match app.song_progress() {
-        Some(p) => motion::lerp_color(t::FAINT(), t::TEXT(), motion::ease_out(p)),
-        None => t::TEXT(),
-    };
-    Style::default().fg(fg).add_modifier(Modifier::BOLD)
+fn song_name_style() -> Style {
+    Style::default().fg(t::TEXT()).add_modifier(Modifier::BOLD)
 }
 
 /// 歌名/进度条/音量格在 `now_playing_lines` 返回行里的位置：行下标（含顶部居中
@@ -1382,7 +1398,7 @@ fn now_playing_lines(
                 } else {
                     trunc(&name, inner)
                 },
-                song_name_style(app),
+                song_name_style(),
             ),
         ]),
         Line::from(vec![
@@ -1549,23 +1565,29 @@ fn draw_player(f: &mut Frame, area: Rect, app: &App, hits: &mut HitZones) {
     } else {
         format!("{} / {}  ", app.queue.index + 1, app.queue.len())
     };
+    let left = vec![
+        Span::styled(
+            pause_icon(app.snap.paused),
+            Style::default().fg(t::ACCENT_DEEP()),
+        ),
+        Span::styled(trunc(&name, (area.width / 3) as usize), song_name_style()),
+        Span::raw("   "),
+        Span::styled(trunc(&sub, (area.width / 2) as usize), t::dim()),
+    ];
+    let left_w = left.iter().map(|s| s.width()).sum::<usize>() as u16;
     let head = spread(
-        vec![
-            Span::styled(
-                pause_icon(app.snap.paused),
-                Style::default().fg(t::ACCENT_DEEP()),
-            ),
-            Span::styled(
-                trunc(&name, (area.width / 3) as usize),
-                song_name_style(app),
-            ),
-            Span::raw("   "),
-            Span::styled(trunc(&sub, (area.width / 2) as usize), t::dim()),
-        ],
+        left,
         vec![Span::styled(queue_pos, t::faint())],
         rows[0].width,
     );
     f.render_widget(Paragraph::new(head).style(t::player_strip()), rows[0]);
+    if let Some(progress) = app.song_progress() {
+        let meta = Rect {
+            width: left_w.min(rows[0].width),
+            ..rows[0]
+        };
+        fx::track_change(progress, meta, t::SURFACE(), f.buffer_mut());
+    }
 
     // 进度 ─ 音量 ─ 模式
     let mode = format!("   模式 {}  ", app.queue.mode.label());
@@ -2547,15 +2569,70 @@ mod tests {
         assert_eq!(line_texts(&lyric_lines(&app, 1, 40)), ["第3行"]);
     }
 
-    /// 切曲：歌名短暂淡入，结束后是正文色。
+    /// 切曲：两种视图里曲目信息都从底色扫入，其余格子（含封面）不动，结束后与静态一致。
     #[test]
-    fn song_name_fades_in_after_a_track_change() {
+    fn track_change_sweeps_only_the_song_info() {
+        let url = "https://example.invalid/cover.jpg";
+        for view in [ViewMode::Play, ViewMode::List] {
+            let mut app = demo_app();
+            app.view = view;
+            app.snap.paused = true; // 停掉顶栏转圈，只留切曲过渡
+            app.cover = CoverState::new(CoverMode::Blocks);
+            set_current_cover(&mut app, Some(url));
+            load_cover(&mut app, url);
+            let settled = render(&mut app, 120, 34).0.backend().buffer().clone();
+
+            app.song_anim = Some(app.now);
+            let (first, text) = render(&mut app, 120, 34);
+            assert!(text.contains("晴天"), "只改颜色，字还在");
+            let rows: Vec<u16> = settled
+                .diff(first.backend().buffer())
+                .iter()
+                .map(|(_, y, cell)| {
+                    assert_eq!(cell.fg, cell.bg, "起点看不见字");
+                    assert_ne!(cell.symbol(), "▀", "不碰封面");
+                    *y
+                })
+                .collect();
+            let span = rows.iter().max().unwrap() - rows.iter().min().unwrap();
+            assert_eq!(span, if view == ViewMode::Play { 2 } else { 0 });
+
+            app.now += motion::SONG_ANIM;
+            let done = render(&mut app, 120, 34).0;
+            assert_eq!(done.backend().buffer(), &settled, "结束后与静态一致");
+        }
+    }
+
+    /// 浮层打开：第一帧就从背景色开始（不会先闪一下完整的浮层），命中区不受影响，
+    /// 结束后与「减少动态效果」下的静态画面完全一致。
+    #[test]
+    fn overlay_fades_in_from_the_first_frame() {
+        let mut still = demo_app();
+        still.reduce_motion = true;
+        still.show_settings = true;
+        let settled = render(&mut still, 120, 34).0.backend().buffer().clone();
+        assert!(still.overlay_anim.is_none());
+
         let mut app = demo_app();
-        assert_eq!(song_name_style(&app).fg, Some(t::TEXT()));
-        app.song_anim = Some(app.now);
-        assert_eq!(song_name_style(&app).fg, Some(t::FAINT()), "起点是浅色");
-        app.now += motion::SONG_ANIM;
-        assert_eq!(song_name_style(&app).fg, Some(t::TEXT()));
+        app.snap.paused = true;
+        still.snap.paused = true;
+        app.show_settings = true;
+        let first = render(&mut app, 120, 34).0.backend().buffer().clone();
+        let rect = app.hits.overlays[0].rect;
+        assert_eq!(rect, still.hits.overlays[0].rect);
+        for (x, y, cell) in settled.diff(&first) {
+            if rect.contains(Position::new(x, y)) {
+                assert_eq!((cell.fg, cell.bg), (t::BG(), t::BG()), "{x},{y}");
+            }
+        }
+
+        app.now += motion::OVERLAY_ANIM;
+        let done = render(&mut app, 120, 34).0.backend().buffer().clone();
+        let left_over = settled.diff(&done);
+        assert!(left_over
+            .iter()
+            .all(|(x, y, _)| !rect.contains(Position::new(*x, *y))));
+        assert_ne!(first, done);
     }
 
     fn set_current_cover(app: &mut App, url: Option<&str>) {

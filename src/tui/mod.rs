@@ -1,6 +1,7 @@
 pub mod app;
 mod cover;
 mod events;
+mod fx;
 mod ime;
 mod library;
 mod logo;
