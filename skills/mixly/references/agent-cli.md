@@ -32,6 +32,7 @@ mixly search "晴天 周杰伦" --platform all --limit 5 --json
 - `status`：`ok`（成功，`songs` 为空表示确实没搜到）| `not_logged_in`（未发请求）| `error`（网络/风控/接口失败，见 `error`）。
 - 退出码：至少一个平台 `ok` 为 0（即使全部为空）；全部失败为 1（stdout 仍有完整 JSON）。
 - `results` 顺序即搜索顺序：local 在前，在线平台按优先侧。
+- 没找到合适的版本时用 `--page 2` 看下一页，`--limit` 保持不变。
 
 ## parts --json
 
@@ -58,6 +59,19 @@ mixly playlist show "通勤" --json
 ```
 
 `index` 即 `playlist remove` / `playlist move` 使用的下标。歌单不存在时退出码 1，stdout 为空。
+
+## playlist import --json
+
+```powershell
+mixly playlist import "https://music.163.com/playlist?id=24381616" --name "通勤" --json
+```
+
+```json
+{"id":"…","name":"通勤","platform":"netease","count":42}
+```
+
+- 支持网易云与 QQ 音乐的歌单、榜单分享链接，也可以传整段分享文案；省略 `--name` 沿用原歌单名。
+- 总是新建本地歌单，重名时自动加序号，以返回的 `name` 为准。链接无效、歌单为空或无权查看时退出码 1，stdout 为空。
 
 ## 播放会话与控制
 

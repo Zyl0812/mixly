@@ -95,7 +95,7 @@ mixly logout --platform bilibili             # 删除本机凭证
 **或者手动敲命令：**
 
 ```bash
-mixly search "海阔天空" --platform all
+mixly search "海阔天空" --platform all        # --page 2 看下一页
 mixly play "晴天"                            # 歌名直接播
 mixly play qq <song_id>                      # 平台 + id 精确播
 mixly play bilibili BV1xx411c7mD             # BV 号 / av 号 / 视频 URL
@@ -129,6 +129,7 @@ mixly playlist remove "test" 2
 mixly playlist move "test" 2 0
 mixly playlist play "test" --random --loop
 mixly playlist list                          # 另有 rename / delete
+mixly playlist import "<分享链接>" --name 通勤   # 导入网易云 / QQ 音乐的歌单或榜单
 ```
 
 ### 导入本地音乐
@@ -145,6 +146,8 @@ mixly local import D:\Music --playlist "本地"
 mixly local list
 mixly local remove <路径>                    # 只出库，不删磁盘文件
 ```
+
+音频旁边有同名 `.lrc`（UTF-8 / UTF-16 / GBK）时会作为歌词显示。
 
 ### 搜索优先平台
 
@@ -202,6 +205,8 @@ mixly tui
 | `/` | 搜索 |
 | `a` | 把选中的搜索结果 / 分 P 加入歌单（弹出歌单选择，Enter 确认；歌单列表里按无效） |
 | `p` | B站分 P 面板（打开即持焦点，Enter 播选中 P，`a` 加单 P，`Ctrl+a` 加整个视频，Tab 返回主列表） |
+| `o` / `e` | 选中的歌（或分 P）下一首播放 / 加入队尾 |
+| `c` / `r` | 新建歌单（粘贴网易云 / QQ 歌单链接则直接导入）/ 重命名 |
 | `d` | 删除歌单中选中的歌（搜索态无效） |
 | `x` | 删除当前歌单（3 秒内再按一次确认） |
 | 右键 | 上下文菜单：歌曲行=播放/删除/调序，歌单标签=删歌单，搜索行=播放/加入歌单 |
@@ -211,7 +216,8 @@ mixly tui
 | `u` | 播放队列浮层（同视频的分 P 折叠成树） |
 | `v` | 列表页 / 播放页 |
 | `i` | 查看登录状态（账号 / 凭证有效期，B站实时校验） |
-| `s` | 设置优先平台（代理与音质为只读状态） |
+| `t` | 显示 / 隐藏歌词翻译 |
+| `s` | 设置：优先平台、响度均衡、歌词翻译（代理与音质为只读状态） |
 | `?` / `F1` | 全部快捷键（窄窗口下是单列，`j` / `k` 或滚轮滚动；也可点底栏右端的「? 帮助」） |
 | `Esc` | 关分 P 面板 / 退出搜索结果 / 退出 |
 | `q` | 退出 |
@@ -223,6 +229,12 @@ mixly tui
 搜索时三个平台各自返回、先到先显示，标签行右侧能看到每个平台的进度；先到的结果马上就能播放，后到的优先平台结果仍排在前面，已经手动选中的歌不会因此跳走。
 
 支持括号粘贴的终端会给粘贴内容添加边界。Mixly 在搜索框和歌单名输入框中将它作为整段文字接收，多行合成一行，在其他位置忽略整段粘贴。旧控制台若把粘贴作为普通按键发送，请先进入输入框。
+
+光标停在搜索结果最后一条时继续往下，会加载下一页。从搜索结果播放时，那首歌插进现有队列，放完接着放原来的；在歌单里播放则换成整张歌单。
+
+播到后段会提前取好下一首，切歌基本没有空白（B站只提前解析链接，不下载）。TUI 开着时，用命令行或 agent 改了歌单，界面会自动刷新。
+
+退出后再打开 TUI，会恢复上次的队列、播放模式和进度，停在原处，按空格接着放（状态存在配置目录的 `queue.json`）。
 
 播放页会显示当前歌曲的专辑封面（后台下载，走已配置的代理）；没有封面、下载失败或窗口太窄时显示内置 Logo 或只显示文字。
 
@@ -273,18 +285,21 @@ skill 里写清了规矩，所以 agent 不会瞎搞：
     "enabled": false,
     "url": "socks5://127.0.0.1:7890"
   },
-  "player": { "mpv_path": "mpv" },
+  "player": { "mpv_path": "mpv", "normalize": false },
   "theme": "organic",
   "ui": {
     "reduce_motion": false,
-    "cover": "auto"
+    "cover": "auto",
+    "lyric_translation": true
   }
 }
 ```
 
 `quality` 可选 Standard | Higher | Exhigh | Lossless，`preferred_platform` 可选 qq | netease | bilibili。
 
-`ui`（可整段省略）：`reduce_motion` 设为 `true` 可关掉歌词换行 / 切歌 / 弹窗过渡、转圈和歌名滚动；`cover` 控制播放页专辑封面，`auto`（默认，kitty / ghostty 用 kitty 图形协议；其它终端启动时会查询一次，确认支持 sixel（如 Windows Terminal 1.22 及以上）就用 sixel 显示原图，否则以及在 tmux / screen 里用彩色字符格）；窗口够宽时封面会自动放大 | `blocks`（强制半块字符格）| `sextant`（强制六分块字符格，细节是半块的 3 倍；需要终端或字体带 Unicode「Symbols for Legacy Computing」字符，Windows Terminal 1.25 及以上自带）| `kitty`（强制 kitty 图形协议）| `sixel`（强制 sixel，终端不支持时封面会显示异常）| `off`（始终显示内置 Logo）。
+`player.normalize` 设为 `true` 开启响度均衡，把不同平台、不同专辑的音量拉到相近水平（EBU R128，-16 LUFS）。它会轻微压缩动态范围，默认关闭；TUI 里按 `s` 可随时切换。
+
+`ui`（可整段省略）：`lyric_translation` 控制是否在当前歌词下面显示翻译（平台提供时）；`reduce_motion` 设为 `true` 可关掉歌词换行 / 切歌 / 弹窗过渡、转圈和歌名滚动；`cover` 控制播放页专辑封面，`auto`（默认，kitty / ghostty 用 kitty 图形协议；其它终端启动时会查询一次，确认支持 sixel（如 Windows Terminal 1.22 及以上）就用 sixel 显示原图，否则以及在 tmux / screen 里用彩色字符格）；窗口够宽时封面会自动放大 | `blocks`（强制半块字符格）| `sextant`（强制六分块字符格，细节是半块的 3 倍；需要终端或字体带 Unicode「Symbols for Legacy Computing」字符，Windows Terminal 1.25 及以上自带）| `kitty`（强制 kitty 图形协议）| `sixel`（强制 sixel，终端不支持时封面会显示异常）| `off`（始终显示内置 Logo）。
 
 TUI 主题：`theme` 字段指向配置目录下 `theme/<主题名>.theme.toml`。首次运行会自动写出 `theme/organic.theme.toml` 作为模板，复制改名后即可自定义；文件里只需覆盖想改的颜色（`[colors]` 下 14 个 `#rrggbb` 字段），其余回落到内置 organic 配色。
 

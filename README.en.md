@@ -130,6 +130,7 @@ mixly playlist remove "test" 2
 mixly playlist move "test" 2 0
 mixly playlist play "test" --random --loop
 mixly playlist list                          # also: rename / delete
+mixly playlist import "<share link>" --name Commute   # import a NetEase / QQ Music playlist or chart
 ```
 
 ### Import local music
@@ -146,6 +147,8 @@ mixly local import D:\Music --playlist "Local"
 mixly local list
 mixly local remove <path>                    # removes from the library, not from disk
 ```
+
+A `.lrc` file with the same name next to the audio (UTF-8 / UTF-16 / GBK) is used for lyrics.
 
 ### Preferred search platform
 
@@ -203,6 +206,8 @@ mixly tui
 | `/` | Search |
 | `a` | Add the selected search hit / part to a playlist (playlist picker, Enter to confirm; no-op in the playlist list) |
 | `p` | Bilibili multi-part panel (focused on open, Enter plays a part, `a` adds one part, `Ctrl+a` adds all, Tab back to main list) |
+| `o` / `e` | Play the selected song (or part) next / append it to the queue |
+| `c` / `r` | New playlist (paste a NetEase / QQ Music playlist link to import it) / rename |
 | `d` | Delete the selected song from the playlist (no-op on search hits) |
 | `x` | Delete the current playlist (press again within 3s to confirm) |
 | Right click | Context menu: song row = play / delete / reorder, playlist tab = delete playlist, search hit = play / add to playlist |
@@ -212,7 +217,8 @@ mixly tui
 | `u` | Play queue overlay (parts of one video collapse into a tree) |
 | `v` | List view / now-playing view |
 | `i` | Login status (account / token expiry, live check for Bilibili) |
-| `s` | Settings (preferred platform, current proxy and quality) |
+| `t` | Show / hide the lyric translation |
+| `s` | Settings: preferred platform, loudness normalization, lyric translation (proxy and quality are read-only) |
 | `?` / `F1` | All shortcuts (single column in narrow windows, scroll with `j` / `k` or the wheel; the "? 帮助" entry at the right end of the bottom bar is clickable too) |
 | `Esc` | Close the parts panel / leave search results / quit |
 | `q` | Quit |
@@ -225,6 +231,12 @@ The bottom bar follows the current focus (playlist / search results / parts pane
 Search results arrive per platform: whichever answers first is shown first, with per-platform progress on the right of the tab row. Early results are playable right away; results from the preferred platform still sort first when they arrive later, and a song you have already selected stays selected.
 
 On terminals with bracketed paste, the search and playlist-name fields accept a whole paste and join multiple lines into one. Mixly ignores a framed paste outside these fields. On older consoles that send pasted text as keystrokes, open the input field first.
+
+Moving past the last search result loads the next page. Playing a search result inserts it into the current queue, which continues afterwards; playing from a playlist replaces the queue with that playlist.
+
+The next track is fetched ahead of time, so track changes are close to gapless (for Bilibili only the link is resolved, nothing is downloaded). Playlist edits made from the command line or an agent show up in a running TUI automatically.
+
+Reopening the TUI restores the last queue, play mode and position, paused; press Space to continue (stored in `queue.json` in the config directory).
 
 The now-playing view shows the album cover of the current song (downloaded in the background through the configured proxy); without a cover, on a failed download or in a narrow window it falls back to the built-in logo or text only.
 
@@ -273,18 +285,21 @@ Config directory (via `directories` crate):
     "enabled": false,
     "url": "socks5://127.0.0.1:7890"
   },
-  "player": { "mpv_path": "mpv" },
+  "player": { "mpv_path": "mpv", "normalize": false },
   "theme": "organic",
   "ui": {
     "reduce_motion": false,
-    "cover": "auto"
+    "cover": "auto",
+    "lyric_translation": true
   }
 }
 ```
 
 `quality`: Standard | Higher | Exhigh | Lossless; `preferred_platform`: qq | netease | bilibili.
 
-`ui` (the whole section is optional): set `reduce_motion` to `true` to turn off the lyric / track-change / popup transitions, the spinner and the title marquee; `cover` controls the album cover on the now-playing view: `auto` (default — kitty graphics protocol in kitty / ghostty; other terminals are queried once at startup and get the real image via sixel if they report support, e.g. Windows Terminal 1.22+; otherwise, and inside tmux / screen, colored character cells); the cover grows when the window is wide enough | `blocks` (always half-block cells) | `sextant` (always 2×3 sextant cells, three times the detail of half blocks; needs a terminal or font with the Unicode "Symbols for Legacy Computing" glyphs, built into Windows Terminal 1.25+) | `kitty` (always the kitty graphics protocol) | `sixel` (always sixel; the cover is garbled if the terminal does not support it) | `off` (always the built-in logo).
+Set `player.normalize` to `true` for loudness normalization, which brings platforms and albums to a similar volume (EBU R128, -16 LUFS). It slightly compresses the dynamic range and is off by default; toggle it any time with `s` in the TUI.
+
+`ui` (the whole section is optional): `lyric_translation` shows the translation below the current lyric line when the platform provides one; set `reduce_motion` to `true` to turn off the lyric / track-change / popup transitions, the spinner and the title marquee; `cover` controls the album cover on the now-playing view: `auto` (default — kitty graphics protocol in kitty / ghostty; other terminals are queried once at startup and get the real image via sixel if they report support, e.g. Windows Terminal 1.22+; otherwise, and inside tmux / screen, colored character cells); the cover grows when the window is wide enough | `blocks` (always half-block cells) | `sextant` (always 2×3 sextant cells, three times the detail of half blocks; needs a terminal or font with the Unicode "Symbols for Legacy Computing" glyphs, built into Windows Terminal 1.25+) | `kitty` (always the kitty graphics protocol) | `sixel` (always sixel; the cover is garbled if the terminal does not support it) | `off` (always the built-in logo).
 
 TUI theme: `theme` points to `theme/<name>.theme.toml` under the config directory. On first run the template `theme/organic.theme.toml` is written out — copy and rename it to customize; override only the colors you want (`[colors]`, 14 `#rrggbb` fields), the rest fall back to the built-in organic palette.
 
