@@ -168,6 +168,7 @@ pub(super) fn start_load(app: &mut App, deps: &TuiDeps, options: LoadOptions) {
     };
     cancel_load(app);
     app.resume_at = None;
+    app.load_start = options.start_at;
     let generation = app.load_generation;
     app.status_message = format!("加载中 {}", song.name);
     if !options.reconnect {
@@ -247,6 +248,10 @@ fn handle_load_failure(app: &mut App, deps: &TuiDeps, options: LoadOptions, err:
     }
     // 歌没放出来，它的歌词也不要再换上来
     cancel_load(app);
+    if options.start_at > 0.0 && !options.reconnect {
+        // 续播没成功（比如还没联网）：进度留着，再按空格重试
+        app.resume_at = Some(options.start_at);
+    }
     app.error = Some(if options.reconnect {
         format!("卡顿重连失败: {err}")
     } else {

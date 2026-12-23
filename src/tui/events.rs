@@ -83,6 +83,10 @@ pub enum AppEvent {
     ToggleLogin,
     /// ? / F1：快捷键浮层
     ToggleHelp,
+    /// o：选中的歌插到当前曲之后
+    PlayNext,
+    /// e：选中的歌排到队尾
+    Enqueue,
     /// s：设置浮层（优先平台 / 代理状态）
     ToggleSettings,
     Char(char),
@@ -262,6 +266,8 @@ fn map_key_normal(key: KeyEvent) -> AppEvent {
         KeyCode::Char('/') => AppEvent::Search,
         KeyCode::Char('a') => AppEvent::Add,
         KeyCode::Char('p') => AppEvent::ToggleParts,
+        KeyCode::Char('o') => AppEvent::PlayNext,
+        KeyCode::Char('e') => AppEvent::Enqueue,
         KeyCode::Char('+') | KeyCode::Char('=') => AppEvent::VolumeUp,
         KeyCode::Char('-') => AppEvent::VolumeDown,
         KeyCode::Right | KeyCode::Char('l') => AppEvent::SeekForward,
@@ -306,6 +312,8 @@ mod tests {
         assert_eq!(map_key_normal(key('c')), AppEvent::CreatePlaylist);
         assert_eq!(map_key_normal(key('r')), AppEvent::RenamePlaylist);
         assert_eq!(map_key_normal(key('s')), AppEvent::ToggleSettings);
+        assert_eq!(map_key_normal(key('o')), AppEvent::PlayNext);
+        assert_eq!(map_key_normal(key('e')), AppEvent::Enqueue);
     }
 
     /// 全程不按 Shift：大写键不再绑定任何功能，调序只走 Ctrl+↑/↓。

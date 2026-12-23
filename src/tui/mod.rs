@@ -6,6 +6,7 @@ mod library;
 mod logo;
 mod motion;
 mod playback;
+mod resume;
 mod search;
 mod term;
 pub mod theme;

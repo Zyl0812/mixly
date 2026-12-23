@@ -347,6 +347,7 @@ fn hints(ctx: HintCtx) -> &'static [(&'static str, &'static str)] {
         HintCtx::Search => &[
             ("j/k", "移动"),
             ("Enter", "播放"),
+            ("o", "下一首放"),
             ("a", "加入歌单"),
             ("Tab", "切源"),
             ("Esc", "返回歌单"),
@@ -360,6 +361,7 @@ fn hints(ctx: HintCtx) -> &'static [(&'static str, &'static str)] {
             ("/", "搜索"),
             ("Tab", "切歌单"),
             ("v", "播放页"),
+            ("o", "下一首放"),
             ("d", "删除"),
             ("p", "分 P"),
             ("u", "队列"),

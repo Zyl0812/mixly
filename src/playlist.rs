@@ -553,6 +553,33 @@ impl PlayQueue {
         }
     }
 
+    /// 插到当前曲之后，下一首就播（随机模式下也是）。队列为空时直接成为队列。
+    pub fn insert_next(&mut self, songs: Vec<Song>) {
+        if self.songs.is_empty() {
+            return self.push(songs);
+        }
+        let (at, n) = (self.index + 1, songs.len());
+        self.songs.splice(at..at, songs);
+        for i in &mut self.shuffle_order {
+            if *i >= at {
+                *i += n;
+            }
+        }
+        let pos = self
+            .shuffle_order
+            .iter()
+            .position(|&i| i == self.index)
+            .map_or(self.shuffle_order.len(), |p| p + 1);
+        self.shuffle_order.splice(pos..pos, at..at + n);
+    }
+
+    /// 追加到队尾（随机模式下排在本轮最后）。
+    pub fn push(&mut self, songs: Vec<Song>) {
+        let start = self.songs.len();
+        self.songs.extend(songs);
+        self.shuffle_order.extend(start..self.songs.len());
+    }
+
     /// 用补全后的元数据覆盖当前曲（播放时 enrich 后写回队列，供 UI 展示）。
     /// 当前选中的整段视频在后台解析为多 P，保留下标和其余歌单曲目。
     pub(crate) fn expand_current(&mut self, parts: Vec<Song>) {
@@ -818,6 +845,45 @@ mod tests {
         assert!(q.advance());
         assert_eq!(q.current().unwrap().id, "b");
         assert!(!q.advance());
+    }
+
+    fn queue_ids(q: &PlayQueue) -> Vec<&str> {
+        q.songs.iter().map(|s| s.id.as_str()).collect()
+    }
+
+    #[test]
+    fn insert_next_plays_right_after_current_in_every_mode() {
+        for mode in PlayMode::ALL {
+            let mut q = PlayQueue::from_songs(["0", "1", "2", "3"].map(sample_song).to_vec());
+            q.jump(1);
+            q.set_mode(mode);
+            q.insert_next(vec![sample_song("a"), sample_song("b")]);
+            assert_eq!(queue_ids(&q), ["0", "1", "a", "b", "2", "3"]);
+            assert_eq!(q.current().unwrap().id, "1");
+            assert!(q.next_manual());
+            assert_eq!(q.current().unwrap().id, "a", "{mode:?}");
+            assert!(q.next_manual());
+            assert_eq!(q.current().unwrap().id, "b", "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn push_appends_and_shuffle_still_visits_everything_once() {
+        let mut q = PlayQueue::default();
+        q.insert_next(vec![sample_song("0")]);
+        q.set_mode(PlayMode::Shuffle);
+        q.push(vec![sample_song("1"), sample_song("2")]);
+        q.insert_next(vec![sample_song("3")]);
+        let mut seen: Vec<String> = (0..4)
+            .map(|_| {
+                let id = q.current().unwrap().id.clone();
+                q.advance();
+                id
+            })
+            .collect();
+        assert_eq!(seen[..2], ["0", "3"]);
+        seen.sort();
+        assert_eq!(seen, ["0", "1", "2", "3"]);
     }
 
     #[test]

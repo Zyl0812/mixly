@@ -1,3 +1,4 @@
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -23,6 +24,7 @@ use super::playback::{
     note_progress_and_check_stall, receive_meta, recover_stalled_playback, start_load,
     tick_prefetch, toggle_play, LoadOptions, LoadOutcome, Prefetcher, SongMeta,
 };
+use super::resume::{self, ResumeSaver};
 use super::search::{default_tab, relocate_cursor, SearchReply, SearchSession};
 use super::term::TerminalGuard;
 use super::ui;
@@ -176,6 +178,8 @@ pub enum MenuTarget {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MenuAction {
     Play,
+    PlayNext,
+    Enqueue,
     RemoveFromPlaylist,
     MoveUp,
     MoveDown,
@@ -191,6 +195,8 @@ impl MenuAction {
     pub fn label(self) -> &'static str {
         match self {
             Self::Play => "播放",
+            Self::PlayNext => "下一首播放",
+            Self::Enqueue => "加入队列",
             Self::RemoveFromPlaylist => "从歌单删除",
             Self::MoveUp => "上移一位",
             Self::MoveDown => "下移一位",
@@ -203,17 +209,24 @@ impl MenuAction {
     }
 }
 
-/// 目标决定菜单内容：歌单里的歌能删能调序，搜索结果只能播放/入单，标签只删整单，
+/// 目标决定菜单内容：歌都能播放/排队，歌单里的还能删能调序，搜索结果能入单，标签只管整单，
 /// 「模式」标签列出全部播放模式（PlayMode 有运行期值，所以返回 Vec）。
 pub fn menu_actions(target: MenuTarget) -> Vec<MenuAction> {
     match target {
         MenuTarget::PlaylistSong => vec![
             MenuAction::Play,
+            MenuAction::PlayNext,
+            MenuAction::Enqueue,
             MenuAction::RemoveFromPlaylist,
             MenuAction::MoveUp,
             MenuAction::MoveDown,
         ],
-        MenuTarget::SearchSong => vec![MenuAction::Play, MenuAction::AddToPlaylist],
+        MenuTarget::SearchSong => vec![
+            MenuAction::Play,
+            MenuAction::PlayNext,
+            MenuAction::Enqueue,
+            MenuAction::AddToPlaylist,
+        ],
         MenuTarget::PlaylistTab => vec![
             MenuAction::CreatePlaylist,
             MenuAction::RenamePlaylist,
@@ -363,6 +376,10 @@ pub struct App {
     pub prefetch: Prefetcher,
     /// 队列是从上次退出时恢复的、还没加载：记着该从哪一秒接着放
     pub resume_at: Option<f64>,
+    /// 正在加载的歌要从第几秒开始放
+    pub load_start: f64,
+    /// 队列与进度的落盘节奏
+    pub saver: ResumeSaver,
     /// 切歌世代计数：每次发起新加载 +1；任务完成时代号若已过期（用户又切了别的歌）就丢弃结果
     pub load_generation: u64,
     /// s 切换：设置浮层（优先平台 / 代理状态）
@@ -463,6 +480,8 @@ impl App {
             pending_meta: None,
             prefetch: Prefetcher::default(),
             resume_at: None,
+            load_start: 0.0,
+            saver: ResumeSaver::default(),
             load_generation: 0,
             show_settings: false,
             prefer,
@@ -615,6 +634,35 @@ fn show_resume_point(app: &mut App) {
     app.snap.eof = false;
 }
 
+/// 写进断点续播文件的进度。`snap` 在切歌途中还是上一首的，放完的歌则该从头开始。
+fn position_to_save(app: &App) -> f64 {
+    if app.load_task.is_some() {
+        app.load_start
+    } else if app.snap.eof {
+        0.0
+    } else {
+        app.snap.time_pos
+    }
+}
+
+/// 恢复上次退出时的队列，停在原处等用户按空格。
+fn restore_queue(app: &mut App, path: &Path) {
+    let Some(state) = resume::load(path) else {
+        return;
+    };
+    app.saver = ResumeSaver::restored(state.clone(), app.now);
+    let (queue, position) = state.into_queue();
+    app.queue = queue;
+    app.resume_at = Some(position);
+    if let Some(song) = app.queue.current() {
+        app.status_message = format!(
+            "空格继续播放「{}」（{}）",
+            song.name,
+            ui::fmt_time(position)
+        );
+    }
+}
+
 pub struct TuiDeps {
     pub api: Arc<ApiClient>,
     pub store: PlaylistStore,
@@ -622,6 +670,8 @@ pub struct TuiDeps {
     pub player: Arc<Mutex<MpvPlayer>>,
     /// 下载音频用的 HTTP 客户端（预取下一首）
     pub http: reqwest::Client,
+    /// 断点续播状态文件
+    pub queue_state: PathBuf,
     pub proxy: ProxyDecision,
     /// 双平台搜索时优先的平台
     pub prefer: Platform,
@@ -650,6 +700,7 @@ pub async fn run_tui_in_session(deps: TuiDeps, session: &mut Session) -> Result<
     let mut terminal = Terminal::new(backend)?;
 
     let mut app = App::new(Vec::new(), deps.prefer, deps.quality);
+    restore_queue(&mut app, &deps.queue_state);
     reload_playlists(&mut app, &deps.store);
     if let Some(err) = app.error.take() {
         app.status_message = err;
@@ -664,6 +715,12 @@ pub async fn run_tui_in_session(deps: TuiDeps, session: &mut Session) -> Result<
     }));
 
     let result = run_loop(&mut terminal, &mut app, &deps, session, &mut control).await;
+
+    let position = position_to_save(&app);
+    let (now, state) = (Instant::now(), &deps.queue_state);
+    if let Err(e) = app.saver.save(state, &app.queue, position, now) {
+        warn!(error = %format!("{e:#}"), "播放队列没有保存");
+    }
 
     // 在途的后台请求不再需要；终端上若放着图形协议的封面也一并撤掉
     abort_search_tasks(&mut app);
@@ -807,6 +864,14 @@ async fn run_loop(
             load_after_eof(app, deps);
         } else if stalled {
             recover_stalled_playback(app, deps);
+        }
+
+        let position = position_to_save(app);
+        if let Err(e) =
+            app.saver
+                .save_if_due(&deps.queue_state, &app.queue, position, Instant::now())
+        {
+            warn!(error = %format!("{e:#}"), "播放队列没有保存");
         }
 
         if let Some(client) = &cover_client {
@@ -1224,16 +1289,12 @@ async fn handle_event(app: &mut App, deps: &TuiDeps, input: Input) -> Flow {
             }
         }
         AppEvent::ToggleParts => toggle_parts(app, deps),
+        AppEvent::PlayNext => queue_selected(app, deps, true),
+        AppEvent::Enqueue => queue_selected(app, deps, false),
         AppEvent::VolumeUp => nudge_volume(app, deps, 5.0).await,
         AppEvent::VolumeDown => nudge_volume(app, deps, -5.0).await,
-        AppEvent::SeekForward => {
-            let player = deps.player.lock().await;
-            let _ = player.seek_relative(5.0).await;
-        }
-        AppEvent::SeekBack => {
-            let player = deps.player.lock().await;
-            let _ = player.seek_relative(-5.0).await;
-        }
+        AppEvent::SeekForward => nudge_seek(app, deps, 5.0).await,
+        AppEvent::SeekBack => nudge_seek(app, deps, -5.0).await,
         AppEvent::CycleMode => {
             app.queue.cycle_mode();
             app.status_message = format!("模式: {}", app.queue.mode.label());
@@ -1749,6 +1810,8 @@ async fn run_menu_action(app: &mut App, deps: &TuiDeps) {
     // 目标行/歌单在菜单弹出时就已经选中了，这里只管动作。
     match action {
         MenuAction::Play => play_selected(app, deps),
+        MenuAction::PlayNext => queue_selected(app, deps, true),
+        MenuAction::Enqueue => queue_selected(app, deps, false),
         MenuAction::RemoveFromPlaylist => delete_selected_song(app, deps),
         MenuAction::MoveUp | MenuAction::MoveDown => {
             let delta = if action == MenuAction::MoveUp { -1 } else { 1 };
@@ -2023,8 +2086,11 @@ async fn play_selected_part(app: &mut App, deps: &TuiDeps) {
 }
 
 /// 播放主列表当前选中（Enter 与双击共用）：歌单整单排队 / 搜索结果单曲（多 P 展开）。
+///
+/// 歌单里播放是「从这首开始放整张歌单」；搜索结果只是临时想听一首，插进现有队列、
+/// 放完接着放原来的，不把队列冲掉。
 fn play_selected(app: &mut App, deps: &TuiDeps) {
-    let (songs, index) = match app.focus {
+    match app.focus {
         FocusPane::Songs => {
             let Some(playlist) = app.playlists.get(app.playlist_cursor) else {
                 return;
@@ -2032,19 +2098,71 @@ fn play_selected(app: &mut App, deps: &TuiDeps) {
             if app.song_cursor >= playlist.songs.len() {
                 return;
             }
-            (playlist.songs.clone(), app.song_cursor)
+            // 模式是播放器的状态，不随队列内容重置
+            let mode = app.queue.mode;
+            app.queue = PlayQueue::from_songs(playlist.songs.clone());
+            app.queue.jump(app.song_cursor);
+            app.queue.set_mode(mode);
         }
         FocusPane::Search => {
             let Some(song) = app.search_active().get(app.search_cursor) else {
                 return;
             };
-            (vec![song.clone()], 0)
+            let song = song.clone();
+            play_within_queue(&mut app.queue, song);
         }
-    };
+    }
     cancel_parts_request(app);
-    app.queue = PlayQueue::from_songs(songs);
-    app.queue.jump(index);
     start_load(app, deps, LoadOptions::picked());
+}
+
+/// 把这首歌放进队列并切过去；正好就是当前曲时不重复插入（等于从头再放）。
+fn play_within_queue(queue: &mut PlayQueue, song: Song) {
+    let current = queue
+        .current()
+        .is_some_and(|s| s.platform == song.platform && s.id == song.id);
+    if current {
+        return;
+    }
+    let was_empty = queue.is_empty();
+    queue.insert_next(vec![song]);
+    if !was_empty {
+        queue.jump(queue.index + 1);
+    }
+}
+
+/// o / e：选中的歌（或分 P 面板里选中的 P）插到当前曲之后 / 排到队尾。
+/// 队列本来是空的就直接开始放。
+fn queue_selected(app: &mut App, deps: &TuiDeps, next: bool) {
+    let song = if app.parts_focused {
+        app.parts.as_ref().and_then(|v| {
+            v.parts
+                .get(app.parts_cursor)
+                .map(|p| bilibili_part_song(v, p))
+        })
+    } else {
+        app.selected_song().cloned()
+    };
+    let Some(song) = song else {
+        app.status_message = "没有选中的歌".into();
+        return;
+    };
+    let name = song.name.clone();
+    let was_empty = app.queue.is_empty();
+    if next {
+        app.queue.insert_next(vec![song]);
+    } else {
+        app.queue.push(vec![song]);
+    }
+    if was_empty {
+        start_load(app, deps, LoadOptions::picked());
+        return;
+    }
+    app.status_message = if next {
+        format!("下一首播放「{name}」")
+    } else {
+        format!("「{name}」已加入队列（共 {} 首）", app.queue.len())
+    };
 }
 
 /// 点击音量格：直接设到目标音量。AO 未初始化（未播过歌）时音量未知，不编数。
@@ -2092,6 +2210,17 @@ async fn drag_seek_to(app: &mut App, deps: &TuiDeps, x: u16) {
         return;
     }
     seek_absolute_to(app, deps, seek_ratio(bar, x) * dur).await;
+}
+
+/// h / l：前后跳几秒。
+async fn nudge_seek(app: &mut App, deps: &TuiDeps, delta: f64) {
+    if let Some(position) = app.resume_at {
+        let end = app.snap.duration.max(position);
+        seek_absolute_to(app, deps, (position + delta).clamp(0.0, end)).await;
+        return;
+    }
+    let player = deps.player.lock().await;
+    let _ = player.seek_relative(delta).await;
 }
 
 /// seek 到绝对位置并把快照/歌词/卡顿看门狗立刻对齐到落点，不等下一轮 200ms 轮询。
@@ -2491,6 +2620,36 @@ mod tests {
         );
     }
 
+    /// 断点续播：恢复后是暂停在原处的样子，不算在播放（不提帧、不判卡顿）。
+    #[test]
+    fn restored_queue_shows_as_paused_at_the_saved_position() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let mut app = bare_app();
+        restore_queue(&mut app, &path);
+        assert!(app.queue.is_empty() && app.resume_at.is_none());
+
+        let mut song = song_of(Platform::Qq, "a");
+        song.duration_ms = Some(200_000);
+        let queue = PlayQueue::from_songs(vec![song]);
+        ResumeSaver::default()
+            .save(&path, &queue, 83.0, app.now)
+            .unwrap();
+        restore_queue(&mut app, &path);
+        assert!(app.status_message.contains("空格继续播放"));
+        app.snap = PlaybackSnapshot::default();
+        show_resume_point(&mut app);
+        assert_eq!((app.snap.time_pos, app.snap.duration), (83.0, 200.0));
+        assert!(app.snap.paused);
+        app.now += Duration::from_secs(5);
+        assert_eq!(frame_interval(&app), motion::FRAME_IDLE);
+        assert!(!note_progress_and_check_stall(&mut app));
+        assert_eq!(position_to_save(&app), 83.0);
+        // 放完的歌下次从头开始
+        app.snap.eof = true;
+        assert_eq!(position_to_save(&app), 0.0);
+    }
+
     /// 输入框粘贴：多行并成一行，长度封顶。
     #[test]
     fn paste_into_input_is_single_line_and_bounded() {
@@ -2505,6 +2664,22 @@ mod tests {
         paste_into_input(&mut app, &"长".repeat(INPUT_MAX_CHARS + 50));
         assert_eq!(app.input_buffer.chars().count(), INPUT_MAX_CHARS);
         assert!(app.status_message.contains("过长"));
+    }
+
+    #[test]
+    fn playing_a_search_hit_keeps_the_existing_queue() {
+        let mut q = PlayQueue::default();
+        play_within_queue(&mut q, song_of(Platform::Qq, "x"));
+        assert_eq!((q.len(), q.index), (1, 0));
+
+        let mut q = PlayQueue::from_songs(["a", "b"].map(|i| song_of(Platform::Qq, i)).to_vec());
+        play_within_queue(&mut q, song_of(Platform::Netease, "x"));
+        assert_eq!(q.current().unwrap().id, "x");
+        assert!(q.advance(), "放完接着放原来的队列");
+        assert_eq!(q.current().unwrap().id, "b");
+        // 再点一次正在放的歌：从头放，不重复插入
+        play_within_queue(&mut q, song_of(Platform::Qq, "b"));
+        assert_eq!((q.len(), q.index), (3, 2));
     }
 
     #[test]

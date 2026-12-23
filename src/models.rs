@@ -263,7 +263,7 @@ pub struct LyricText {
     pub translation: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum PlayMode {
     #[default]
     Sequential,

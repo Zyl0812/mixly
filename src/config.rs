@@ -162,6 +162,8 @@ pub struct AppPaths {
     pub now_playing: PathBuf,
     /// 本地音乐库索引
     pub local_library: PathBuf,
+    /// TUI 退出时的播放队列与进度（断点续播）
+    pub queue_state: PathBuf,
 }
 
 impl AppPaths {
@@ -178,6 +180,7 @@ impl AppPaths {
             bilibili_token: config_dir.join("bilibili_token.json"),
             now_playing: config_dir.join("now-playing.json"),
             local_library: config_dir.join("local_library.json"),
+            queue_state: config_dir.join("queue.json"),
             config_dir,
         })
     }

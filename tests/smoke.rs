@@ -56,6 +56,7 @@ fn anonymous_api(dir: &std::path::Path) -> ApiClient {
         bilibili_token: dir.join("bilibili_token.json"),
         now_playing: dir.join("now-playing.json"),
         local_library: dir.join("local_library.json"),
+        queue_state: dir.join("queue.json"),
     };
     ApiClient::new(paths, Quality::Exhigh)
 }

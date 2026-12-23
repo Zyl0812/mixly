@@ -1432,6 +1432,7 @@ async fn cmd_tui(
             relay,
             player: player.clone(),
             http: client,
+            queue_state: paths.queue_state.clone(),
             proxy,
             prefer,
             quality: mixly::quality_from_config(cfg),
