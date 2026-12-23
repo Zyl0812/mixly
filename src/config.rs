@@ -201,8 +201,7 @@ pub fn save_config(path: &Path, cfg: &Config) -> Result<()> {
         fs::create_dir_all(parent)?;
     }
     let text = serde_json::to_string_pretty(cfg).context("serialize config")?;
-    fs::write(path, text).with_context(|| format!("write config {}", path.display()))?;
-    Ok(())
+    crate::fsutil::write_atomic(path, text.as_bytes())
 }
 
 pub fn quality_from_config(cfg: &Config) -> Quality {

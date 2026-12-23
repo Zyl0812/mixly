@@ -1239,12 +1239,20 @@ async fn cmd_playlist(
             println!("已创建歌单「{}」id={}", pl.name, pl.id);
         }
         PlaylistCmd::List => {
-            let list = store.list()?;
-            if list.is_empty() {
+            let loaded = store.load_all()?;
+            if loaded.playlists.is_empty() && loaded.broken.is_empty() {
                 println!("（暂无歌单）");
             }
-            for pl in list {
+            for pl in loaded.playlists {
                 println!("{}  {}  （{} 首）", pl.id, pl.name, pl.songs.len());
+            }
+            for bad in loaded.broken {
+                eprintln!(
+                    "歌单「{}」读取失败，文件仍在 {}：{}",
+                    bad.name,
+                    bad.path.display(),
+                    bad.error
+                );
             }
         }
         PlaylistCmd::Show { id_or_name, json } => {

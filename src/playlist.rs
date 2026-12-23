@@ -1,10 +1,13 @@
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
+use tracing::warn;
 use uuid::Uuid;
 
+use crate::fsutil::{write_atomic, FileLock};
 use crate::models::{PlayMode, Playlist, Song};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -19,9 +22,27 @@ struct PlaylistMeta {
     file: String,
 }
 
+/// 歌单存储：`index.json` + 每个歌单一个 JSON。
+///
+/// CLI 和 TUI 可能同时开着：每次「读 - 改 - 写」都在 `.lock` 的独占锁里完成，
+/// 每个文件都是原子替换；读取不加锁，看到的总是某个完整版本。
 pub struct PlaylistStore {
     dir: PathBuf,
     index_path: PathBuf,
+}
+
+/// [`PlaylistStore::load_all`] 的结果：能读的歌单 + 读不出来的（名字与原因）。
+#[derive(Debug, Default)]
+pub struct LoadedPlaylists {
+    pub playlists: Vec<Playlist>,
+    pub broken: Vec<BrokenPlaylist>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrokenPlaylist {
+    pub name: String,
+    pub path: PathBuf,
+    pub error: String,
 }
 
 impl PlaylistStore {
@@ -30,12 +51,17 @@ impl PlaylistStore {
         fs::create_dir_all(&dir)?;
         let index_path = dir.join("index.json");
         let store = Self { dir, index_path };
+        let _lock = store.lock()?;
         if !store.index_path.exists() {
             store.write_index(&PlaylistIndex {
                 playlists: Vec::new(),
             })?;
         }
         Ok(store)
+    }
+
+    fn lock(&self) -> Result<FileLock> {
+        FileLock::acquire(&self.dir.join(".lock"))
     }
 
     fn read_index(&self) -> Result<PlaylistIndex> {
@@ -46,35 +72,63 @@ impl PlaylistStore {
 
     fn write_index(&self, index: &PlaylistIndex) -> Result<()> {
         let text = serde_json::to_string_pretty(index)?;
-        fs::write(&self.index_path, text)?;
-        Ok(())
+        write_atomic(&self.index_path, text.as_bytes())
     }
 
     fn playlist_path(&self, file: &str) -> PathBuf {
         self.dir.join(file)
     }
 
-    pub fn list(&self) -> Result<Vec<Playlist>> {
+    /// 索引文件的修改标记。任何一次写歌单都会重写索引，所以它变了就说明有人改过
+    /// （可能是另一个进程），调用方据此决定要不要重新读取。
+    pub fn revision(&self) -> Option<(SystemTime, u64)> {
+        let meta = fs::metadata(&self.index_path).ok()?;
+        Some((meta.modified().ok()?, meta.len()))
+    }
+
+    /// 读取全部歌单。单个文件损坏不影响其它歌单，但会列进 `broken`，不会悄悄消失。
+    pub fn load_all(&self) -> Result<LoadedPlaylists> {
         let index = self.read_index()?;
-        let mut out = Vec::new();
+        let mut out = LoadedPlaylists::default();
         for meta in index.playlists {
-            if let Ok(pl) = self.load_file(&self.playlist_path(&meta.file)) {
-                out.push(pl);
+            let path = self.playlist_path(&meta.file);
+            match self.load_file(&path) {
+                Ok(pl) => out.playlists.push(pl),
+                // 不加锁读：读完索引后歌单刚好被另一个进程删掉，不算损坏
+                Err(_) if !path.exists() && !self.indexed(&meta.id) => {}
+                Err(e) => {
+                    warn!(name = %meta.name, path = %path.display(), error = %format!("{e:#}"), "歌单读取失败");
+                    out.broken.push(BrokenPlaylist {
+                        name: meta.name,
+                        path,
+                        error: format!("{e:#}"),
+                    });
+                }
             }
         }
         Ok(out)
     }
 
-    fn load_file(&self, path: &Path) -> Result<Playlist> {
-        let text = fs::read_to_string(path)?;
-        Ok(serde_json::from_str(&text)?)
+    pub fn list(&self) -> Result<Vec<Playlist>> {
+        Ok(self.load_all()?.playlists)
     }
 
+    fn indexed(&self, id: &str) -> bool {
+        self.read_index()
+            .is_ok_and(|index| index.playlists.iter().any(|m| m.id == id))
+    }
+
+    fn load_file(&self, path: &Path) -> Result<Playlist> {
+        let text = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+        serde_json::from_str(&text).with_context(|| format!("parse {}", path.display()))
+    }
+
+    /// 调用方必须已持有 [`Self::lock`]。
     fn save_playlist(&self, pl: &Playlist) -> Result<()> {
         let file = format!("{}.json", pl.id);
         let path = self.playlist_path(&file);
         let text = serde_json::to_string_pretty(pl)?;
-        fs::write(path, text)?;
+        write_atomic(&path, text.as_bytes())?;
 
         let mut index = self.read_index()?;
         if let Some(m) = index.playlists.iter_mut().find(|m| m.id == pl.id) {
@@ -92,14 +146,20 @@ impl PlaylistStore {
     }
 
     pub fn create(&self, name: &str) -> Result<Playlist> {
+        self.create_with(name, Vec::new())
+    }
+
+    /// 新建歌单并一次写入全部歌曲（导入在线歌单用，不逐首改写文件）。
+    pub fn create_with(&self, name: &str, songs: Vec<Song>) -> Result<Playlist> {
         let now = now_ts();
         let pl = Playlist {
             id: Uuid::new_v4().to_string(),
             name: name.to_string(),
-            songs: Vec::new(),
+            songs,
             created_at: now,
             updated_at: now,
         };
+        let _lock = self.lock()?;
         self.save_playlist(&pl)?;
         Ok(pl)
     }
@@ -115,6 +175,7 @@ impl PlaylistStore {
     }
 
     pub fn delete(&self, id_or_name: &str) -> Result<()> {
+        let _lock = self.lock()?;
         let mut index = self.read_index()?;
         let pos = index
             .playlists
@@ -123,12 +184,14 @@ impl PlaylistStore {
             .with_context(|| format!("playlist not found: {id_or_name}"))?;
         let meta = index.playlists.remove(pos);
         let path = self.playlist_path(&meta.file);
-        let _ = fs::remove_file(path);
+        // 先摘索引再删文件：中途失败最多留个孤儿文件，不会出现「索引指向空」
         self.write_index(&index)?;
+        let _ = fs::remove_file(path);
         Ok(())
     }
 
     pub fn rename(&self, id_or_name: &str, new_name: &str) -> Result<Playlist> {
+        let _lock = self.lock()?;
         let mut pl = self.find(id_or_name)?;
         pl.name = new_name.to_string();
         pl.updated_at = now_ts();
@@ -137,6 +200,7 @@ impl PlaylistStore {
     }
 
     pub fn add_song(&self, id_or_name: &str, song: Song) -> Result<Playlist> {
+        let _lock = self.lock()?;
         let mut pl = self.find(id_or_name)?;
         pl.songs.push(song);
         pl.updated_at = now_ts();
@@ -156,6 +220,7 @@ impl PlaylistStore {
             return Ok(false);
         };
 
+        let _lock = self.lock()?;
         let index = self.read_index()?;
         let mut updated = false;
         for meta in index.playlists {
@@ -183,6 +248,7 @@ impl PlaylistStore {
     }
 
     pub fn remove_at(&self, id_or_name: &str, index: usize) -> Result<Playlist> {
+        let _lock = self.lock()?;
         let mut pl = self.find(id_or_name)?;
         if index >= pl.songs.len() {
             bail!("index {index} out of range (len={})", pl.songs.len());
@@ -193,7 +259,46 @@ impl PlaylistStore {
         Ok(pl)
     }
 
+    /// 删除界面上选中的那首歌。`index` 是界面看到的下标，磁盘上的歌单可能已被另一个
+    /// 进程改过，所以按 `expected` 核对：对不上就找离得最近的同一首，找不到则拒绝。
+    pub fn remove_song(&self, id: &str, index: usize, expected: &Song) -> Result<Playlist> {
+        let _lock = self.lock()?;
+        let mut pl = self.find(id)?;
+        let at = locate_song(&pl.songs, index, expected)
+            .with_context(|| format!("歌单已被其他程序修改，里面没有「{}」了", expected.name))?;
+        pl.songs.remove(at);
+        pl.updated_at = now_ts();
+        self.save_playlist(&pl)?;
+        Ok(pl)
+    }
+
+    /// 把选中的歌上移（`delta < 0`）/ 下移，核对规则同 [`Self::remove_song`]。
+    /// 返回新歌单和这首歌的新下标；已经到顶 / 到底时下标不变。
+    pub fn shift_song(
+        &self,
+        id: &str,
+        index: usize,
+        expected: &Song,
+        delta: i32,
+    ) -> Result<(Playlist, usize)> {
+        let _lock = self.lock()?;
+        let mut pl = self.find(id)?;
+        let from = locate_song(&pl.songs, index, expected)
+            .with_context(|| format!("歌单已被其他程序修改，里面没有「{}」了", expected.name))?;
+        let to = from
+            .saturating_add_signed(delta as isize)
+            .min(pl.songs.len() - 1);
+        if from != to {
+            let song = pl.songs.remove(from);
+            pl.songs.insert(to, song);
+            pl.updated_at = now_ts();
+            self.save_playlist(&pl)?;
+        }
+        Ok((pl, to))
+    }
+
     pub fn reorder(&self, id_or_name: &str, from: usize, to: usize) -> Result<Playlist> {
+        let _lock = self.lock()?;
         let mut pl = self.find(id_or_name)?;
         let len = pl.songs.len();
         if len == 0 {
@@ -216,8 +321,17 @@ impl PlaylistStore {
     }
 }
 
+/// 在 `songs` 里找 `expected`：优先原下标，否则取离它最近的同平台同 ID 条目。
+fn locate_song(songs: &[Song], index: usize, expected: &Song) -> Option<usize> {
+    songs
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.platform == expected.platform && s.id == expected.id)
+        .map(|(i, _)| i)
+        .min_by_key(|i| i.abs_diff(index))
+}
+
 fn now_ts() -> i64 {
-    use std::time::{SystemTime, UNIX_EPOCH};
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
@@ -485,6 +599,84 @@ mod tests {
         assert_eq!(store.find(&pl.id).unwrap().name, "Mixed");
         store.delete(&pl.id).unwrap();
         assert!(store.find(&pl.id).is_err());
+    }
+
+    fn ids(pl: &Playlist) -> Vec<&str> {
+        pl.songs.iter().map(|s| s.id.as_str()).collect()
+    }
+
+    /// 界面下标过期（另一个进程删过 / 调过序）时，删的仍是选中的那首。
+    #[test]
+    fn stale_index_never_touches_another_song() {
+        let dir = tempdir().unwrap();
+        let store = PlaylistStore::new(dir.path()).unwrap();
+        let songs = ["1", "2", "3", "4"].map(sample_song).to_vec();
+        let pl = store.create_with("Mix", songs).unwrap();
+        // 另一个进程删掉第一首；界面仍以为「3」在下标 2
+        PlaylistStore::new(dir.path())
+            .unwrap()
+            .remove_at("Mix", 0)
+            .unwrap();
+        let after = store.remove_song(&pl.id, 2, &sample_song("3")).unwrap();
+        assert_eq!(ids(&after), ["2", "4"]);
+        // 已经不在歌单里：拒绝，歌单不变
+        assert!(store.remove_song(&pl.id, 0, &sample_song("1")).is_err());
+        assert_eq!(ids(&store.find("Mix").unwrap()), ["2", "4"]);
+
+        let (after, at) = store.shift_song(&pl.id, 3, &sample_song("4"), -1).unwrap();
+        assert_eq!((ids(&after), at), (vec!["4", "2"], 0));
+        let (_, at) = store.shift_song(&pl.id, 0, &sample_song("4"), -1).unwrap();
+        assert_eq!(at, 0, "到顶不动");
+    }
+
+    #[test]
+    fn duplicate_songs_resolve_to_the_nearest_entry() {
+        let songs = ["1", "2", "1", "3"].map(sample_song);
+        assert_eq!(locate_song(&songs, 2, &sample_song("1")), Some(2));
+        assert_eq!(locate_song(&songs, 0, &sample_song("1")), Some(0));
+        assert_eq!(locate_song(&songs, 9, &sample_song("1")), Some(2));
+        assert_eq!(locate_song(&songs, 0, &sample_song("9")), None);
+    }
+
+    /// 多个写入方同时加歌，一首都不能丢。
+    #[test]
+    fn concurrent_writers_do_not_lose_updates() {
+        let dir = tempdir().unwrap();
+        let pl = PlaylistStore::new(dir.path())
+            .unwrap()
+            .create("Mix")
+            .unwrap();
+        std::thread::scope(|scope| {
+            for t in 0..4 {
+                let (dir, id) = (dir.path(), pl.id.as_str());
+                scope.spawn(move || {
+                    let store = PlaylistStore::new(dir).unwrap();
+                    for i in 0..10 {
+                        store
+                            .add_song(id, sample_song(&format!("{t}-{i}")))
+                            .unwrap();
+                        assert!(store.load_all().unwrap().broken.is_empty());
+                    }
+                });
+            }
+        });
+        let store = PlaylistStore::new(dir.path()).unwrap();
+        assert_eq!(store.find("Mix").unwrap().songs.len(), 40);
+    }
+
+    #[test]
+    fn broken_playlist_is_reported_and_revision_tracks_writes() {
+        let dir = tempdir().unwrap();
+        let store = PlaylistStore::new(dir.path()).unwrap();
+        let bad = store.create("坏的").unwrap();
+        let before = store.revision().unwrap();
+        store.create("好的").unwrap();
+        assert_ne!(store.revision().unwrap(), before);
+        fs::write(dir.path().join(format!("{}.json", bad.id)), "{半截").unwrap();
+        let loaded = store.load_all().unwrap();
+        assert_eq!(loaded.playlists.len(), 1);
+        assert_eq!(loaded.broken.len(), 1);
+        assert_eq!(loaded.broken[0].name, "坏的");
     }
 
     #[test]

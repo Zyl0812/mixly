@@ -48,8 +48,7 @@ impl LocalLibrary {
             songs: self.songs.clone(),
         };
         let text = serde_json::to_string_pretty(&file)?;
-        fs::write(&self.path, text).with_context(|| format!("write {}", self.path.display()))?;
-        Ok(())
+        crate::fsutil::write_atomic(&self.path, text.as_bytes())
     }
 
     pub fn list(&self) -> &[Song] {

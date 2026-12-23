@@ -1,6 +1,7 @@
 pub mod api;
 pub mod cli;
 pub mod config;
+pub mod fsutil;
 pub mod local;
 pub mod lyrics;
 pub mod models;
