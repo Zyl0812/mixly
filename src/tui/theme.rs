@@ -10,6 +10,8 @@ use std::sync::OnceLock;
 use ratatui::style::{Color, Modifier, Style};
 use serde::Deserialize;
 
+use super::motion::lerp_color;
+
 /// 一套主题的完整调色板。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ThemeColors {
@@ -298,9 +300,50 @@ pub fn selected() -> Style {
     Style::default().bg(cur().accent_soft).fg(cur().text)
 }
 
+/// 浮层阴影里的一格该变成什么颜色：在原色上压暗一档，底下的字仍隐约可见。
+pub fn shaded(color: Color) -> Color {
+    shade_with(cur(), color)
+}
+
+/// 浅色主题往正文色（深暖棕）靠，得到同色系的暖灰而不是黑块；深色主题的正文是亮色，
+/// 往它靠会变成发光，所以改往黑色靠，并且压得重一些才看得出来。
+fn shade_with(theme: &ThemeColors, color: Color) -> Color {
+    if luma(theme.text) < luma(theme.bg) {
+        lerp_color(color, theme.text, 0.2)
+    } else {
+        lerp_color(color, Color::Rgb(0, 0, 0), 0.45)
+    }
+}
+
+/// 感知亮度（0–255）。主题色都是 RGB；万一不是就当最暗。
+fn luma(color: Color) -> u32 {
+    match color {
+        Color::Rgb(r, g, b) => (299 * r as u32 + 587 * g as u32 + 114 * b as u32) / 1000,
+        _ => 0,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 阴影跟着主题走：深浅主题都是变暗，且浅色主题下离纯黑很远。
+    #[test]
+    fn shade_darkens_on_both_light_and_dark_themes() {
+        let light = ThemeColors::default();
+        let shadow = shade_with(&light, light.bg);
+        assert!(luma(shadow) < luma(light.bg));
+        assert!(luma(shadow) > 150, "浅色主题的阴影不能是黑块: {shadow:?}");
+
+        let dark = ThemeColors {
+            bg: Color::Rgb(0x1e, 0x1e, 0x2e),
+            text: Color::Rgb(0xcd, 0xd6, 0xf4),
+            ..ThemeColors::default()
+        };
+        assert!(luma(shade_with(&dark, dark.bg)) < luma(dark.bg));
+        // 非 RGB 色不硬改
+        assert_eq!(shade_with(&light, Color::Reset), Color::Reset);
+    }
 
     #[test]
     fn parse_hex_colors() {

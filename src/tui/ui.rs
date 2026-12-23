@@ -16,12 +16,13 @@
 
 use std::time::Instant;
 
-use ratatui::layout::{Constraint, Layout, Position, Rect};
+use ratatui::buffer::Buffer;
+use ratatui::layout::{Constraint, Layout, Offset, Position, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
-    Block, BorderType, Borders, Clear, List, ListItem, ListState, Paragraph, Scrollbar,
-    ScrollbarOrientation, ScrollbarState,
+    Block, BorderType, Borders, CellEffect, Clear, List, ListItem, ListState, Paragraph, Scrollbar,
+    ScrollbarOrientation, ScrollbarState, Shadow,
 };
 use ratatui::Frame;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
@@ -144,7 +145,28 @@ fn centered_rect(area: Rect, w: u16, h: u16, min_w: u16, min_h: u16) -> Option<R
     })
 }
 
-/// 浮层外框：清底 + 圆角边框 + 标题/底部提示，返回内容区。
+/// 浮层阴影向右下偏移多少格。终端格宽高约 1:2，横 2 竖 1 看起来两边一样厚。
+const SHADOW_OFFSET: Offset = Offset::new(2, 1);
+
+/// 半透明阴影：只把底下格子的前景 / 背景各压暗一档，不改字符，所以宽字符不会被切断，
+/// 半块字符的封面也不会糊成条纹。越界部分由 ratatui 按缓冲区裁掉。
+#[derive(Debug)]
+struct SoftShadow;
+
+impl CellEffect for SoftShadow {
+    fn apply(&self, shadow_area: Rect, base_area: Rect, buf: &mut Buffer) {
+        for pos in shadow_area.positions() {
+            if !base_area.contains(pos) {
+                let cell = &mut buf[pos];
+                cell.fg = t::shaded(cell.fg);
+                cell.bg = t::shaded(cell.bg);
+            }
+        }
+    }
+}
+
+/// 浮层外框：清底 + 圆角边框 + 阴影 + 标题/底部提示，返回内容区。阴影画在 `rect` 之外，
+/// 不计入调用方登记的命中区（点阴影等于点浮层外面）。
 fn overlay_block(
     f: &mut Frame,
     rect: Rect,
@@ -159,7 +181,8 @@ fn overlay_block(
         .border_style(border)
         .title(title)
         .title_bottom(Span::styled(footer, t::faint()))
-        .style(Style::default().bg(t::RAISED()));
+        .style(Style::default().bg(t::RAISED()))
+        .shadow(Shadow::custom(SoftShadow).offset(SHADOW_OFFSET));
     let inner = block.inner(rect);
     f.render_widget(block, rect);
     inner
@@ -2229,6 +2252,58 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// 浮层阴影：只压暗浮层右下外侧的格子、不改字符；命中区仍是浮层本体。
+    #[test]
+    fn overlay_shadow_dims_cells_outside_the_rect_only() {
+        let mut app = demo_app();
+        app.view = ViewMode::Play;
+        let (plain, _) = render(&mut app, 120, 34);
+        app.show_settings = true;
+        let (term, _) = render(&mut app, 120, 34);
+        let (plain, buf) = (plain.backend().buffer(), term.backend().buffer());
+
+        let rect = app.hits.overlays[0].rect;
+        assert_eq!(app.hits.overlays.len(), 1);
+        let shadow = rect.offset(SHADOW_OFFSET);
+        for pos in buf.area.positions() {
+            let (was, now) = (&plain[pos], &buf[pos]);
+            // 底栏提示随焦点换内容，不参与比较
+            if rect.contains(pos) || pos.y == 33 {
+                continue;
+            }
+            assert_eq!(was.symbol(), now.symbol(), "浮层外的字符不能变: {pos}");
+            if shadow.contains(pos) {
+                assert_eq!(now.bg, t::shaded(was.bg), "{pos}");
+                assert_eq!(now.fg, t::shaded(was.fg), "{pos}");
+            } else {
+                assert_eq!((was.fg, was.bg), (now.fg, now.bg), "阴影外不能变: {pos}");
+            }
+        }
+        assert_ne!(t::shaded(t::BG()), t::BG(), "阴影看得见");
+    }
+
+    /// 右键菜单贴着窗口右下角、浮层占满整屏时，阴影被裁掉而不是越界 panic。
+    #[test]
+    fn overlay_shadow_is_clipped_at_the_screen_edge() {
+        for (w, h) in [(120u16, 34u16), (40, 14), (24, 12), (12, 6), (4, 3), (1, 1)] {
+            let mut app = demo_app();
+            app.show_help = true;
+            app.show_settings = true;
+            app.context_menu = Some(crate::tui::app::ContextMenu {
+                anchor: (w - 1, h - 1),
+                target: crate::tui::app::MenuTarget::PlayMode,
+                cursor: 0,
+            });
+            render(&mut app, w, h);
+        }
+        let mut term = Terminal::new(TestBackend::new(20, 8)).unwrap();
+        term.draw(|f| {
+            let area = f.area();
+            overlay_block(f, area, Span::raw(""), "", t::line());
+        })
+        .unwrap();
     }
 
     fn render(app: &mut App, w: u16, h: u16) -> (Terminal<TestBackend>, String) {
