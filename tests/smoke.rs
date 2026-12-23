@@ -41,7 +41,92 @@ async fn smoke_netease_search_url_lyrics() {
         .lyrics(Platform::Netease, &songs[0].id)
         .await
         .expect("netease lyrics");
-    assert!(!lrc.is_empty(), "expected lyrics text");
+    assert!(!lrc.original.is_empty(), "expected lyrics text");
+}
+
+/// 匿名客户端：配置目录指到临时目录，不读也不续期用户的登录凭证。
+fn anonymous_api(dir: &std::path::Path) -> ApiClient {
+    let paths = AppPaths {
+        config_dir: dir.to_path_buf(),
+        config_file: dir.join("settings.json"),
+        playlists_dir: dir.join("playlists"),
+        theme_dir: dir.join("theme"),
+        netease_token: dir.join("netease_token.json"),
+        qq_token: dir.join("qq_token.json"),
+        bilibili_token: dir.join("bilibili_token.json"),
+        now_playing: dir.join("now-playing.json"),
+        local_library: dir.join("local_library.json"),
+    };
+    ApiClient::new(paths, Quality::Exhigh)
+}
+
+/// 公开榜单不需要登录；两个平台各取一张。
+#[tokio::test]
+#[ignore]
+async fn smoke_import_public_playlists() {
+    let dir = tempfile::tempdir().unwrap();
+    let api = anonymous_api(dir.path());
+    for link in [
+        "https://music.163.com/#/discover/toplist?id=3778678",
+        "https://y.qq.com/n/ryqq/toplist/26",
+    ] {
+        let list = api.online_playlist(link).await.expect(link);
+        assert!(!list.name.is_empty() && list.songs.len() > 10, "{link}");
+        println!(
+            "{} {} 首, 第一首 {}",
+            list.name,
+            list.songs.len(),
+            list.songs[0].display_line()
+        );
+    }
+}
+
+/// 翻页拿到的是另一批歌。
+#[tokio::test]
+#[ignore]
+async fn smoke_search_pages_differ() {
+    let dir = tempfile::tempdir().unwrap();
+    let api = anonymous_api(dir.path());
+    for platform in [Platform::Netease, Platform::Qq] {
+        let first = api
+            .search_page(platform, "周杰伦", 5, 1)
+            .await
+            .expect("page 1");
+        let second = api
+            .search_page(platform, "周杰伦", 5, 2)
+            .await
+            .expect("page 2");
+        assert!(!second.is_empty(), "{platform}");
+        let overlap = second
+            .iter()
+            .filter(|s| first.iter().any(|f| f.id == s.id))
+            .count();
+        assert!(overlap < second.len(), "{platform}: 第二页和第一页相同");
+    }
+}
+
+/// 外文歌的翻译能对到原文的行上。
+#[tokio::test]
+#[ignore]
+async fn smoke_lyric_translation() {
+    let dir = tempfile::tempdir().unwrap();
+    let api = anonymous_api(dir.path());
+    let songs = api
+        .search(Platform::Netease, "Lemon 米津玄師", 3)
+        .await
+        .expect("search");
+    let text = api
+        .lyrics(Platform::Netease, &songs[0].id)
+        .await
+        .expect("lyrics");
+    let state = mixly::lyrics::lyrics_state(&text);
+    let translated = state.translations.iter().flatten().count();
+    println!(
+        "{}: {} 行, {translated} 行有翻译",
+        songs[0].name,
+        state.lines.len()
+    );
+    assert!(translated * 2 > state.lines.len(), "大部分行应该有翻译");
 }
 
 #[tokio::test]
@@ -65,7 +150,7 @@ async fn smoke_qq_search_url_lyrics() {
         }
     }
     match api.lyrics(Platform::Qq, &song.id).await {
-        Ok(t) => println!("qq lyrics bytes={}", t.len()),
+        Ok(t) => println!("qq lyrics bytes={}", t.original.len()),
         Err(e) => eprintln!("qq lyrics: {e:#}"),
     }
 }

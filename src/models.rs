@@ -222,6 +222,8 @@ impl Quality {
 #[derive(Debug, Clone, Default)]
 pub struct LyricsState {
     pub lines: Vec<(f64, String)>,
+    /// 与 `lines` 逐行对应的翻译；整首没有翻译时为空
+    pub translations: Vec<Option<String>>,
     pub current_index: Option<usize>,
 }
 
@@ -247,6 +249,18 @@ impl LyricsState {
             .and_then(|i| self.lines.get(i))
             .map(|(_, t)| t.as_str())
     }
+
+    /// 当前行的翻译（没有翻译返回 None）。
+    pub fn current_translation(&self) -> Option<&str> {
+        self.translations.get(self.current_index?)?.as_deref()
+    }
+}
+
+/// 平台返回的歌词原文与翻译，均为 LRC 文本。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LyricText {
+    pub original: String,
+    pub translation: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

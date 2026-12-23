@@ -16,7 +16,7 @@ use mixly::config::{
 };
 use mixly::fmt_hms;
 use mixly::local::{song_for_play_path, LocalLibrary};
-use mixly::lyrics::lyrics_state_from_lrc;
+use mixly::lyrics::lyrics_state;
 use mixly::output::{PartsJson, PlatformResult, PlaylistJson, SearchJson, SearchStatus};
 use mixly::player::MpvPlayer;
 use mixly::playlist::{PlayQueue, PlaylistStore};
@@ -1229,8 +1229,8 @@ async fn load_into_player(
 
     // Bilibili 无歌词返回空内容；其余平台失败也按无歌词处理，不阻断播放
     match api.lyrics(song.platform, &song.id).await {
-        Ok(lrc) if !lrc.is_empty() => {
-            let state = lyrics_state_from_lrc(&lrc);
+        Ok(text) if !text.original.is_empty() => {
+            let state = lyrics_state(&text);
             if let Some((_, line)) = state.lines.first() {
                 println!("  ♪ {line}");
             }

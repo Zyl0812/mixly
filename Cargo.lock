@@ -1390,6 +1390,7 @@ dependencies = [
  "clap",
  "crossterm",
  "directories",
+ "encoding_rs",
  "futures-util",
  "image",
  "interprocess",

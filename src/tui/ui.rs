@@ -2430,6 +2430,7 @@ mod tests {
         app.lyrics = LyricsState {
             lines: (0..6).map(|i| (i as f64, format!("第{i}行"))).collect(),
             current_index: Some(3),
+            ..Default::default()
         };
         let settled = lyric_lines(&app, 3, 40);
         assert_eq!(line_texts(&settled), ["第2行", "", "第3行", "", "第4行"]);

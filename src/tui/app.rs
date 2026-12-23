@@ -18,9 +18,10 @@ use super::term::TerminalGuard;
 use super::ui;
 use crate::api::{bilibili_part_song, has_explicit_page, ApiClient, VideoParts};
 use crate::config::{load_config, save_config, AppPaths, ProxyDecision, UiConfig};
-use crate::lyrics::lyrics_state_from_lrc;
+use crate::lyrics::lyrics_state;
 use crate::models::{
-    LoginState, LyricsState, Platform, PlatformLoginInfo, PlayMode, Playlist, Quality, Song,
+    LoginState, LyricText, LyricsState, Platform, PlatformLoginInfo, PlayMode, Playlist, Quality,
+    Song,
 };
 use crate::player::{MpvPlayer, PlaybackSnapshot};
 use crate::playlist::{PlayQueue, PlaylistStore};
@@ -2341,7 +2342,7 @@ pub struct LoadOutcome {
     song: Song,
     parts: Option<Vec<Song>>,
     track: Result<crate::relay::TrackSource>,
-    lyrics: Result<String>,
+    lyrics: Result<LyricText>,
 }
 
 /// 发起一次切歌加载：同步段设状态栏 + 重置跑马灯，网络段（enrich/resolve/lyrics
@@ -2455,8 +2456,8 @@ async fn apply_load_outcome(app: &mut App, deps: &TuiDeps, outcome: LoadOutcome)
     }
 
     match outcome.lyrics {
-        Ok(lrc) => {
-            app.lyrics = lyrics_state_from_lrc(&lrc);
+        Ok(text) => {
+            app.lyrics = lyrics_state(&text);
             app.status_message = format!("正在播放 {}", song.name);
         }
         Err(e) => {
@@ -2779,6 +2780,7 @@ mod tests {
         app.lyrics = LyricsState {
             lines: (0..6).map(|i| (i as f64, format!("第{i}行"))).collect(),
             current_index: Some(current),
+            ..Default::default()
         };
     }
 

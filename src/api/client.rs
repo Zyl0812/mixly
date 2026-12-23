@@ -12,7 +12,7 @@ use tokio::time::sleep;
 use tracing::{info, warn};
 
 use crate::config::AppPaths;
-use crate::models::{LoginState, Platform, PlatformLoginInfo, Quality, Song};
+use crate::models::{LoginState, LyricText, Platform, PlatformLoginInfo, Quality, Song};
 use crate::relay::{RefreshHook, TrackSource};
 
 use super::bilibili::{self, BilibiliClient, ResolvedVideo, SessionStatus};
@@ -648,13 +648,17 @@ impl ApiClient {
             .with_context(|| format!("resolve play url {platform}/{id}"))
     }
 
-    pub async fn lyrics(&self, platform: Platform, id: &str) -> Result<String> {
+    /// 歌词原文与翻译。没有歌词（B 站视频、本地歌曲旁没有同名 .lrc）返回空内容，不算错误。
+    pub async fn lyrics(&self, platform: Platform, id: &str) -> Result<LyricText> {
         if platform == Platform::Bilibili {
-            // 视频没有歌词；空内容不是播放错误
-            return Ok(String::new());
+            return Ok(LyricText::default());
         }
         if platform == Platform::Local {
-            bail!("本地文件暂不支持在线歌词");
+            let original = crate::lyrics::read_sidecar_lrc(std::path::Path::new(id))?;
+            return Ok(LyricText {
+                original: original.unwrap_or_default(),
+                translation: None,
+            });
         }
         let api_plat = Self::to_api_platform(platform)?;
         let token = self.load_token_refreshed(platform).await?;
@@ -669,7 +673,10 @@ impl ApiClient {
             .send()
             .await
             .map_err(|e| anyhow!("lyrics failed ({platform}/{id}): {e}"))?;
-        Ok(result.lyric)
+        Ok(LyricText {
+            original: result.lyric,
+            translation: result.trans_lyric,
+        })
     }
 
     /// Interactive QR login: print QR in terminal and poll until success.
