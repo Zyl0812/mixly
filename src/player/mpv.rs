@@ -87,6 +87,10 @@ impl Drop for Conn {
     }
 }
 
+/// 响度均衡滤镜：EBU R128，目标 -16 LUFS（流媒体常用值），峰值不超过 -1.5 dBTP。
+/// loudnorm 内部升到 192 kHz 处理，后面接 aresample 降回来，避免独占高采样率输出。
+const NORMALIZE_FILTER: &str = "lavfi=[loudnorm=I=-16:TP=-1.5:LRA=11,aresample=48000]";
+
 pub struct MpvPlayer {
     /// 测试里接假的 IPC 服务端时没有子进程。
     child: Option<Child>,
@@ -96,6 +100,8 @@ pub struct MpvPlayer {
     mpv_path: String,
     /// Last successfully loaded URL (local relay), for crash recovery.
     last_url: Option<String>,
+    /// 是否开着响度均衡（mpv 重启后要重新装上）
+    normalize: bool,
     conn: Mutex<Option<Arc<Conn>>>,
     observed: Arc<StdMutex<Observed>>,
     next_id: AtomicU64,
@@ -166,6 +172,7 @@ impl MpvPlayer {
             socket_path: socket_path.to_string(),
             mpv_path: mpv_path.to_string(),
             last_url: None,
+            normalize: false,
             conn: Mutex::new(None),
             observed: Arc::new(StdMutex::new(Observed::default())),
             next_id: AtomicU64::new(1),
@@ -319,6 +326,14 @@ impl MpvPlayer {
         Ok(())
     }
 
+    /// 开关响度均衡，播放中也能切换。
+    pub async fn set_normalize(&mut self, on: bool) -> Result<()> {
+        let filter = if on { NORMALIZE_FILTER } else { "" };
+        self.command(json!(["set_property", "af", filter])).await?;
+        self.normalize = on;
+        Ok(())
+    }
+
     pub async fn seek_relative(&self, delta: f64) -> Result<()> {
         self.command(json!(["seek", delta, "relative"])).await?;
         Ok(())
@@ -371,11 +386,17 @@ impl MpvPlayer {
         let last = self.last_url.clone();
         let path = self.mpv_path.clone();
         let sock = self.socket_path.clone();
+        let normalize = self.normalize;
         // Drop old child
         if let Some(c) = self.child.as_mut() {
             let _ = c.kill().await;
         }
         *self = Self::spawn(&path, &sock).await?;
+        if normalize {
+            if let Err(e) = self.set_normalize(true).await {
+                warn!(error = %e, "mpv 重启后响度均衡恢复失败");
+            }
+        }
         if let Some(url) = last {
             self.loadfile(&url).await?;
         }

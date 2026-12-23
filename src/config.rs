@@ -128,6 +128,9 @@ pub struct PlayerConfig {
     /// Optional override; when omitted, platform default is used.
     #[serde(default)]
     pub socket: Option<String>,
+    /// 响度均衡：把不同平台、不同专辑的音量拉到相近水平。会轻微改变动态范围，默认关
+    #[serde(default)]
+    pub normalize: bool,
 }
 
 fn default_mpv_path() -> String {
@@ -139,6 +142,7 @@ impl Default for PlayerConfig {
         Self {
             mpv_path: default_mpv_path(),
             socket: None,
+            normalize: false,
         }
     }
 }

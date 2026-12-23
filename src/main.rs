@@ -495,6 +495,10 @@ fn cmd_config(paths: &AppPaths, mut cfg: mixly::Config, action: ConfigCmd) -> Re
             );
             println!("mpv: {}", cfg.player.mpv_path);
             println!(
+                "响度均衡: {}",
+                if cfg.player.normalize { "开" } else { "关" }
+            );
+            println!(
                 "主题: {} （{}）",
                 cfg.theme,
                 mixly::tui::theme::theme_file(&paths.theme_dir, &cfg.theme).display()
@@ -634,7 +638,14 @@ async fn spawn_player(cfg: &mixly::Config) -> Result<MpvPlayer> {
         .socket
         .clone()
         .unwrap_or_else(default_mpv_socket_path);
-    MpvPlayer::spawn(&cfg.player.mpv_path, &socket).await
+    let mut player = MpvPlayer::spawn(&cfg.player.mpv_path, &socket).await?;
+    if cfg.player.normalize {
+        // 滤镜装不上（精简版 mpv 没带 loudnorm）不该挡住播放
+        if let Err(e) = player.set_normalize(true).await {
+            warn!(error = %e, "响度均衡启用失败，按原音量播放");
+        }
+    }
+    Ok(player)
 }
 
 /// 解析 play 参数：

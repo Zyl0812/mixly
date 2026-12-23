@@ -85,3 +85,25 @@ async fn volume_round_trips_through_ao_volume() {
     let _ = player.set_volume(original).await;
     let _ = player.shutdown().await;
 }
+
+/// 响度均衡滤镜在真实 mpv 上装得上、拆得掉。mpv 保持空闲，不出声。
+#[tokio::test]
+#[ignore]
+async fn normalize_filter_toggles_on_real_mpv() {
+    let mpv_path = std::env::var("MIXLY_MPV").unwrap_or_else(|_| "mpv".into());
+    let socket = format!("{}-normalize", socket_path());
+    let mut player = match MpvPlayer::spawn(&mpv_path, &socket).await {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("mpv 起不来，跳过：{e}");
+            return;
+        }
+    };
+    for (on, expected) in [(true, 1), (false, 0)] {
+        player.set_normalize(on).await.expect("set af");
+        let reply = player.command(json!(["get_property", "af"])).await.unwrap();
+        let filters = reply["data"].as_array().or(reply.as_array()).cloned();
+        assert_eq!(filters.map(|f| f.len()), Some(expected), "{reply}");
+    }
+    let _ = player.shutdown().await;
+}
