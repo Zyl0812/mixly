@@ -12,16 +12,22 @@ use super::cover::{self, CoverMode, CoverReply, CoverState};
 use super::events::{
     paste_to_single_line, push_input, AppEvent, Input, InputReader, INPUT_MAX_CHARS,
 };
+use super::library::{
+    close_add_picker, confirm_add_picker, create_playlist, delete_current_playlist,
+    delete_selected_song, move_selected_song, open_add_picker, rename_current_playlist,
+};
 use super::motion;
+use super::playback::{
+    apply_load_outcome, load_after_eof, load_current, note_progress_and_check_stall,
+    recover_stalled_playback, start_load, LoadOutcome,
+};
 use super::search::{default_tab, relocate_cursor, SearchReply, SearchSession};
 use super::term::TerminalGuard;
 use super::ui;
-use crate::api::{bilibili_part_song, has_explicit_page, ApiClient, VideoParts};
+use crate::api::{bilibili_part_song, ApiClient, VideoParts};
 use crate::config::{load_config, save_config, AppPaths, ProxyDecision, UiConfig};
-use crate::lyrics::lyrics_state;
 use crate::models::{
-    LoginState, LyricText, LyricsState, Platform, PlatformLoginInfo, PlayMode, Playlist, Quality,
-    Song,
+    LoginState, LyricsState, Platform, PlatformLoginInfo, PlayMode, Playlist, Quality, Song,
 };
 use crate::player::{MpvPlayer, PlaybackSnapshot};
 use crate::playlist::{PlayQueue, PlaylistStore};
@@ -518,9 +524,6 @@ impl App {
         }
     }
 }
-
-/// 网络中断导致 time_pos 停滞超过这个时长（且未暂停、未 eof）就判定为卡死，触发重连。
-const STALL_TIMEOUT: Duration = Duration::from_secs(8);
 
 /// 快照使用 mpv 常连通道。动画额外绘制的帧复用最近一次快照。
 const SNAPSHOT_INTERVAL: Duration = Duration::from_millis(200);
@@ -1470,7 +1473,7 @@ fn persist_prefer(p: Platform) -> Result<()> {
 
 /// 作废进行中的分 P 请求（关闭、换歌、重新发起时）。请求号前进后，
 /// 它的回复即使已经在通道里也会被 [`apply_parts_reply`] 丢弃。
-fn cancel_parts_request(app: &mut App) {
+pub(super) fn cancel_parts_request(app: &mut App) {
     app.parts_request += 1;
     if let Some(pending) = app.parts_pending.take() {
         if let Some(task) = pending.task {
@@ -1544,81 +1547,6 @@ fn apply_parts_reply(app: &mut App, request: u64, result: Result<VideoParts, Str
     }
 }
 
-/// B 站多 P 视频（未显式指定 P）展开为按 P 顺序的全部条目；否则返回 None。
-async fn expand_bilibili_parts(api: &ApiClient, song: &Song) -> Option<Vec<Song>> {
-    if song.platform != Platform::Bilibili || has_explicit_page(&song.id) {
-        return None;
-    }
-    match api.bilibili_parts(&song.id).await {
-        Ok(v) if v.parts.len() > 1 => {
-            Some(v.parts.iter().map(|p| bilibili_part_song(&v, p)).collect())
-        }
-        Ok(_) => None,
-        Err(e) => {
-            warn!(id = %song.id, error = %e, "expand bilibili parts failed; play as single");
-            None
-        }
-    }
-}
-
-/// a：把待加入的歌曲暂存起来并弹出歌单选择浮层（打开即持焦点）。
-fn open_add_picker(app: &mut App, songs: Vec<Song>) {
-    if app.playlists.is_empty() || songs.is_empty() {
-        app.status_message = "还没有歌单，无法加入".into();
-        return;
-    }
-    let n = songs.len();
-    app.pending_add = songs;
-    // 默认停在当前歌单上，多数情况下就是要加到这里
-    app.add_picker_cursor = app.playlist_cursor.min(app.playlists.len() - 1);
-    app.status_message = if n > 1 {
-        format!("选择歌单（{n} 首）：j/k 移动，Enter 确认，Esc 取消")
-    } else {
-        "选择歌单：j/k 移动，Enter 确认，Esc 取消".into()
-    };
-}
-
-fn close_add_picker(app: &mut App) {
-    app.pending_add.clear();
-    app.add_picker_cursor = 0;
-}
-
-/// 浮层里按 Enter：把暂存的歌曲加进选中的歌单。
-fn confirm_add_picker(app: &mut App, deps: &TuiDeps) {
-    // 取走待加入列表 = 关闭浮层
-    let songs = std::mem::take(&mut app.pending_add);
-    let idx = app.add_picker_cursor;
-    app.add_picker_cursor = 0;
-    add_songs_to_playlist(app, deps, idx, songs);
-}
-
-/// 一组歌曲加入指定歌单并刷新本地缓存的歌单列表。
-fn add_songs_to_playlist(app: &mut App, deps: &TuiDeps, pl_idx: usize, songs: Vec<Song>) {
-    let Some(pl) = app.playlists.get(pl_idx) else {
-        app.status_message = "没有选中的歌单".into();
-        return;
-    };
-    let total = songs.len();
-    let pl_id = pl.id.clone();
-    let pl_name = pl.name.clone();
-    let mut added = 0usize;
-    for song in songs {
-        match deps.store.add_song(&pl_id, song) {
-            Ok(_) => added += 1,
-            Err(e) => {
-                app.error = Some(format!("加入歌单失败: {e}"));
-                break;
-            }
-        }
-    }
-    app.playlists = deps.store.list().unwrap_or_default();
-    app.status_message = if total <= 1 {
-        format!("已加入歌单「{pl_name}」")
-    } else {
-        format!("已把 {added}/{total} P 加入歌单「{pl_name}」")
-    };
-}
-
 /// `+` / `-` 调音量。失败不再吞掉——音量看不见就是当初被删掉的原因。
 async fn nudge_volume(app: &mut App, deps: &TuiDeps, delta: f64) {
     let Some(cur) = app.snap.volume else {
@@ -1666,119 +1594,6 @@ fn clamp_move(cur: usize, delta: i32, len: usize) -> usize {
 const DOUBLE_CLICK_MS: u128 = 400;
 /// 拖拽 seek 的最小间隔，避免刷爆 mpv IPC。
 const DRAG_SEEK_INTERVAL: Duration = Duration::from_millis(150);
-
-/// 鼠标左键分发。顺序：浮层（最顶层优先；有浮层但没点中任何一个 = 点外部，
-/// 关闭最顶层浮层，点击不穿透）→ ▶/⏸ → 音量格 → 进度条（按下即 seek 并进拖拽态）
-/// → 歌单标签 → 主列表（单击选中、双击播放）。
-/// d：删除当前歌单里选中的歌。搜索态无效（删搜索结果没有意义）。
-/// 光标跟随：删掉最后一行就上移一位；播放队列是独立快照，不受影响。
-fn delete_selected_song(app: &mut App, deps: &TuiDeps) {
-    if app.focus != FocusPane::Songs {
-        app.status_message = "搜索结果不能删除，Esc 返回歌单后再按 d".into();
-        return;
-    }
-    let Some(pl) = app.playlists.get(app.playlist_cursor) else {
-        app.status_message = "没有选中的歌单".into();
-        return;
-    };
-    let idx = app.song_cursor;
-    let Some(song) = pl.songs.get(idx) else {
-        return;
-    };
-    let name = song.name.clone();
-    let pl_id = pl.id.clone();
-    match deps.store.remove_at(&pl_id, idx) {
-        Ok(_) => {
-            app.playlists = deps.store.list().unwrap_or_default();
-            let len = app
-                .playlists
-                .get(app.playlist_cursor)
-                .map(|p| p.songs.len())
-                .unwrap_or(0);
-            if app.song_cursor >= len {
-                app.song_cursor = len.saturating_sub(1);
-            }
-            app.status_message = format!("已删除 {name}");
-        }
-        Err(e) => app.error = Some(format!("删除失败: {e}")),
-    }
-}
-
-/// 二次确认的有效窗口：第一次按 x 后 3 秒内再按才生效。
-const CONFIRM_DELETE_MS: u128 = 3000;
-
-/// x：删除当前歌单。第一次按只是 arm（状态栏提示），3 秒内再按一次才真正删除。
-/// 右键菜单的「删除歌单」也走这里，所以菜单选一次同样只是 arm。
-fn delete_current_playlist(app: &mut App, deps: &TuiDeps) {
-    let Some(pl) = app.playlists.get(app.playlist_cursor) else {
-        app.status_message = "没有选中的歌单".into();
-        return;
-    };
-    let armed = app
-        .confirm_delete_playlist
-        .as_ref()
-        .map(|(id, at)| *id == pl.id && at.elapsed().as_millis() <= CONFIRM_DELETE_MS)
-        .unwrap_or(false);
-    if !armed {
-        app.confirm_delete_playlist = Some((pl.id.clone(), Instant::now()));
-        app.status_message = format!(
-            "再按一次 x 确认删除歌单「{}」（{} 首）",
-            pl.name,
-            pl.songs.len()
-        );
-        return;
-    }
-    app.confirm_delete_playlist = None;
-    let name = pl.name.clone();
-    let id = pl.id.clone();
-    match deps.store.delete(&id) {
-        Ok(()) => {
-            app.playlists = deps.store.list().unwrap_or_default();
-            app.playlist_cursor = app
-                .playlist_cursor
-                .min(app.playlists.len().saturating_sub(1));
-            app.song_cursor = 0;
-            app.status_message = format!("已删除歌单「{name}」");
-        }
-        Err(e) => app.error = Some(format!("删除歌单失败: {e}")),
-    }
-}
-
-/// c：新建歌单。创建成功后切到新歌单，光标归零。
-fn create_playlist(app: &mut App, deps: &TuiDeps, name: &str) {
-    match deps.store.create(name) {
-        Ok(pl) => {
-            let new_id = pl.id.clone();
-            app.playlists = deps.store.list().unwrap_or_default();
-            if let Some(pos) = app.playlists.iter().position(|p| p.id == new_id) {
-                app.playlist_cursor = pos;
-                app.song_cursor = 0;
-            }
-            app.status_message = format!("已创建歌单「{name}」");
-        }
-        Err(e) => app.error = Some(format!("创建歌单失败: {e}")),
-    }
-}
-
-/// r：重命名当前歌单。光标按 id 跟随，避免列表顺序变化后串位。
-fn rename_current_playlist(app: &mut App, deps: &TuiDeps, new_name: &str) {
-    let Some(pl) = app.playlists.get(app.playlist_cursor) else {
-        app.status_message = "没有选中的歌单".into();
-        return;
-    };
-    let id = pl.id.clone();
-    match deps.store.rename(&id, new_name) {
-        Ok(_) => {
-            app.playlists = deps.store.list().unwrap_or_default();
-            if let Some(pos) = app.playlists.iter().position(|p| p.id == id) {
-                app.playlist_cursor = pos;
-            }
-            app.status_message = format!("已重命名为「{new_name}」");
-        }
-        Err(e) => app.error = Some(format!("重命名歌单失败: {e}")),
-    }
-}
-
 /// 鼠标事件统一分发（浮层信息已经在命中区里，跟浮层开关状态无关）。
 /// 返回 true 表示这是个鼠标事件、已经处理完，调用方直接进入下一轮。
 async fn handle_mouse(app: &mut App, deps: &TuiDeps, ev: &AppEvent) -> bool {
@@ -2260,236 +2075,6 @@ async fn seek_absolute_to(app: &mut App, deps: &TuiDeps, target: f64) {
     app.last_progress_at = Instant::now();
     app.status_message = format!("跳转到 {}", ui::fmt_time(target));
 }
-
-/// eof 自动切下一首：失败时后台回收阶段会自动跳过坏曲目，最多尝试 queue.len() 首
-/// （见 [`apply_load_outcome`] 里 `retries_left` 的处理）。
-async fn load_after_eof(app: &mut App, deps: &TuiDeps) -> Result<()> {
-    let attempts = app.queue.len().max(1) as u32;
-    start_load(app, deps, None, attempts - 1, false);
-    Ok(())
-}
-
-fn advance_after_load_failure(queue: &mut PlayQueue) -> bool {
-    queue.mode != PlayMode::LoopOne && queue.advance()
-}
-
-/// 记录 time_pos 前进情况；未暂停/未 eof 但连续 [`STALL_TIMEOUT`] 没有前进则判定卡死。
-fn note_progress_and_check_stall(app: &mut App) -> bool {
-    let progressed = (app.snap.time_pos - app.last_progress_pos).abs() > 0.25;
-    // 没有当前曲目 / 加载进行中（mpv 还没拿到新文件）/ 暂停中 / 已 eof / 正常前进：
-    // 都不算停滞，把水位推到当前位置
-    if app.queue.current().is_none()
-        || app.load_task.is_some()
-        || app.snap.paused
-        || app.snap.eof
-        || progressed
-    {
-        app.last_progress_pos = app.snap.time_pos;
-        app.last_progress_at = Instant::now();
-        return false;
-    }
-    app.last_progress_at.elapsed() >= STALL_TIMEOUT
-}
-
-/// 网络中断导致 mpv 的流已死时，重新解析播放链接、reload，并跳回卡住前的位置。
-/// 跳回的 seek 挪到了后台任务完成后的 [`apply_load_outcome`] 里（带上 resume_at）。
-async fn recover_stalled_playback(app: &mut App, deps: &TuiDeps) -> Result<()> {
-    let resume_at = app.snap.time_pos;
-    app.status_message = "播放卡顿，正在重新连接…".into();
-    start_load(app, deps, Some(resume_at), 0, false);
-    Ok(())
-}
-
-/// `delta`: -1 上移，+1 下移。仅在焦点为歌曲列表时生效。
-fn move_selected_song(app: &mut App, deps: &TuiDeps, delta: i32) -> Result<()> {
-    if app.focus != FocusPane::Songs {
-        app.status_message = "搜索结果里不能调序，Esc 返回歌单后再试（Ctrl+↑/↓）".into();
-        return Ok(());
-    }
-    let Some(pl) = app.playlists.get(app.playlist_cursor) else {
-        app.status_message = "没有选中的歌单".into();
-        return Ok(());
-    };
-    let from = app.song_cursor;
-    let len = pl.songs.len();
-    if len < 2 {
-        app.status_message = "歌曲不足，无需调序".into();
-        return Ok(());
-    }
-    let to = from as i32 + delta;
-    if to < 0 || to >= len as i32 {
-        app.status_message = "已经到顶/底了".into();
-        return Ok(());
-    }
-    let to = to as usize;
-    let pl_id = pl.id.clone();
-    deps.store.reorder(&pl_id, from, to)?;
-    app.playlists = deps.store.list().unwrap_or_default();
-    // 光标跟随被移动的那一首
-    app.song_cursor = to;
-    app.status_message = format!("已调序：{from} → {to}");
-    Ok(())
-}
-
-/// [`start_load`] 后台任务的返回值：网络结果 + 发起时的上下文。
-/// `generation` 用于回收阶段丢弃过期结果（用户又切了别的歌）；
-/// `resume_at` 是卡顿重连场景要跳回的位置；`retries_left` 是 eof 自动切歌时
-/// 跳过坏曲目还能重试的次数（手动切歌 / 卡顿重连都是 0，失败就直接报错，不跳歌）。
-pub struct LoadOutcome {
-    generation: u64,
-    resume_at: Option<f64>,
-    retries_left: u32,
-    song: Song,
-    parts: Option<Vec<Song>>,
-    track: Result<crate::relay::TrackSource>,
-    lyrics: Result<LyricText>,
-}
-
-/// 发起一次切歌加载：同步段设状态栏 + 重置跑马灯，网络段（enrich/resolve/lyrics
-/// 并发跑，三者都只依赖 song 本身）丢进后台任务，立刻返回，不阻塞事件循环。
-/// 发起前会 abort 上一个还没完成的加载任务。
-fn start_load(
-    app: &mut App,
-    deps: &TuiDeps,
-    resume_at: Option<f64>,
-    retries_left: u32,
-    expand_parts: bool,
-) {
-    let Some(song) = app.queue.current().cloned() else {
-        return;
-    };
-    if let Some(task) = app.load_task.take() {
-        task.abort();
-    }
-    app.load_generation += 1;
-    let generation = app.load_generation;
-    app.status_message = format!("加载中 {}", song.name);
-    // 新歌从头开始滚动歌名
-    app.marquee_epoch = Instant::now();
-    // 切曲：歌名做一次短淡入（减少动态效果 / 失焦时不做）
-    app.song_anim = app.motion_enabled().then(Instant::now);
-    let api = Arc::clone(&deps.api);
-    app.load_task = Some(tokio::spawn(async move {
-        let parts = if expand_parts {
-            expand_bilibili_parts(&api, &song).await
-        } else {
-            None
-        };
-        let song = parts
-            .as_ref()
-            .and_then(|songs| songs.first())
-            .unwrap_or(&song);
-        let (enriched, track, lyrics) = tokio::join!(
-            api.enrich_song_metadata(song),
-            api.resolve_track(song),
-            api.lyrics(song.platform, &song.id),
-        );
-        LoadOutcome {
-            generation,
-            resume_at,
-            retries_left,
-            parts,
-            song: enriched,
-            track,
-            lyrics,
-        }
-    }));
-}
-
-/// 加载失败（拿不到播放链接，或 loadfile/set_pause 失败）时的落点：
-/// 还有重试预算就跳到队列下一首继续加载，否则把错误写进状态栏。
-fn handle_load_failure(
-    app: &mut App,
-    deps: &TuiDeps,
-    resume_at: Option<f64>,
-    retries_left: u32,
-    err: String,
-) {
-    if retries_left > 0 && advance_after_load_failure(&mut app.queue) {
-        start_load(app, deps, resume_at, retries_left - 1, false);
-    } else if resume_at.is_some() {
-        app.error = Some(format!("卡顿重连失败: {err}"));
-    } else {
-        app.error = Some(err);
-    }
-}
-
-/// 后台加载任务回来后，在拥有 deps 的事件循环上下文里把结果落到播放状态
-///（NEVER call load_current while holding the player mutex 的约束在这里天然满足：
-/// 这段代码本来就不在任何 player 锁里跑）。
-async fn apply_load_outcome(app: &mut App, deps: &TuiDeps, outcome: LoadOutcome) -> Option<Song> {
-    let song = outcome.song;
-    if let Some(parts) = outcome.parts {
-        app.queue.expand_current(parts);
-    }
-    app.queue.update_current(song.clone());
-    match deps.store.backfill_album(&song) {
-        Ok(true) => match deps.store.list() {
-            Ok(playlists) => app.playlists = playlists,
-            Err(e) => warn!(error = %e, "reload playlists after album backfill failed"),
-        },
-        Ok(false) => {}
-        Err(e) => warn!(error = %e, "persist enriched album failed"),
-    }
-
-    let resume_at = outcome.resume_at;
-    let retries_left = outcome.retries_left;
-    let track = match outcome.track {
-        Ok(t) => t,
-        Err(e) => {
-            let msg = format!("获取播放链接失败 {}: {e:#}", song.id);
-            handle_load_failure(app, deps, resume_at, retries_left, msg);
-            return None;
-        }
-    };
-    deps.relay.set_track(track).await;
-    {
-        let mut player = deps.player.lock().await;
-        if let Err(e) = player.loadfile(&deps.relay.current_url()).await {
-            handle_load_failure(app, deps, resume_at, retries_left, e.to_string());
-            return None;
-        }
-        if let Err(e) = player.set_pause(false).await {
-            handle_load_failure(app, deps, resume_at, retries_left, e.to_string());
-            return None;
-        }
-    }
-
-    match outcome.lyrics {
-        Ok(text) => {
-            app.lyrics = lyrics_state(&text);
-            app.status_message = format!("正在播放 {}", song.name);
-        }
-        Err(e) => {
-            app.lyrics = LyricsState::default();
-            app.status_message = format!("正在播放 {}（无歌词: {e}）", song.name);
-        }
-    }
-
-    if let Some(resume_at) = resume_at {
-        if resume_at > 0.0 {
-            let player = deps.player.lock().await;
-            if let Err(e) = player.seek_absolute(resume_at).await {
-                app.error = Some(format!("卡顿重连失败: {e}"));
-                return Some(song);
-            }
-        }
-        app.last_progress_pos = resume_at;
-        app.last_progress_at = Instant::now();
-        app.status_message = format!("已重新连接，跳转到 {resume_at:.0}s");
-    }
-    Some(song)
-}
-
-/// 兼容原签名的薄包装：发起后台加载，同步部分总是成功。真正的失败（拿不到播放
-/// 链接、mpv loadfile 失败等）在后台任务回来后由 [`apply_load_outcome`] 写进 `app.error`。
-async fn load_current(app: &mut App, deps: &TuiDeps) -> Result<()> {
-    // 手动换歌：还在拉的分 P 列表不再需要，回来也不弹面板
-    cancel_parts_request(app);
-    start_load(app, deps, None, 0, false);
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2885,29 +2470,5 @@ mod tests {
     fn view_mode_toggles() {
         assert_eq!(ViewMode::List.toggled(), ViewMode::Play);
         assert_eq!(ViewMode::Play.toggled(), ViewMode::List);
-    }
-
-    #[test]
-    fn failed_track_skips_sequential_but_not_loop_one() {
-        fn song(id: &str) -> Song {
-            Song {
-                platform: Platform::Qq,
-                id: id.into(),
-                name: id.into(),
-                artists: vec![],
-                album: None,
-                duration_ms: None,
-                cover_url: None,
-            }
-        }
-
-        let mut sequential = PlayQueue::from_songs(vec![song("a"), song("b")]);
-        assert!(advance_after_load_failure(&mut sequential));
-        assert_eq!(sequential.current().map(|song| song.id.as_str()), Some("b"));
-
-        let mut loop_one = PlayQueue::from_songs(vec![song("a")]);
-        loop_one.set_mode(PlayMode::LoopOne);
-        assert!(!advance_after_load_failure(&mut loop_one));
-        assert_eq!(loop_one.current().map(|song| song.id.as_str()), Some("a"));
     }
 }
