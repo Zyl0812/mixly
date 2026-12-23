@@ -87,6 +87,8 @@ pub enum AppEvent {
     PlayNext,
     /// e：选中的歌排到队尾
     Enqueue,
+    /// t：显示 / 隐藏歌词翻译
+    ToggleTranslation,
     /// s：设置浮层（优先平台 / 代理状态）
     ToggleSettings,
     Char(char),
@@ -105,8 +107,8 @@ pub enum AppEvent {
 
 /// 一次最多归并的原始事件数：粘贴大段文本时也不会无限占住事件循环。
 const MAX_BATCH: usize = 4096;
-/// 输入框最多保留的字符数（粘贴整篇文章也只取开头）。
-pub const INPUT_MAX_CHARS: usize = 200;
+/// 输入框最多保留的字符数（粘贴整篇文章也只取开头；带一长串参数的分享文案放得下）。
+pub const INPUT_MAX_CHARS: usize = 500;
 
 #[derive(Default)]
 pub struct InputReader {
@@ -268,6 +270,7 @@ fn map_key_normal(key: KeyEvent) -> AppEvent {
         KeyCode::Char('p') => AppEvent::ToggleParts,
         KeyCode::Char('o') => AppEvent::PlayNext,
         KeyCode::Char('e') => AppEvent::Enqueue,
+        KeyCode::Char('t') => AppEvent::ToggleTranslation,
         KeyCode::Char('+') | KeyCode::Char('=') => AppEvent::VolumeUp,
         KeyCode::Char('-') => AppEvent::VolumeDown,
         KeyCode::Right | KeyCode::Char('l') => AppEvent::SeekForward,

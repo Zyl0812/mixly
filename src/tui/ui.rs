@@ -36,6 +36,7 @@ use super::fx;
 use super::logo;
 use super::motion;
 use super::search::SourceStatus;
+use super::settings::SettingItem;
 use super::theme as t;
 use crate::models::{LoginState, Platform, Song};
 
@@ -218,13 +219,18 @@ fn draw_header(f: &mut Frame, area: Rect, app: &App) {
     if app.input_mode != InputMode::Normal {
         let (label, hint) = match app.input_mode {
             InputMode::Search => ("  搜索 › ", "  Enter 搜索 · Esc 取消"),
-            InputMode::CreatePlaylist => ("  新歌单 › ", "  Enter 创建 · Esc 取消"),
+            InputMode::CreatePlaylist => {
+                ("  新歌单 › ", "  Enter 创建 · 可粘贴歌单链接 · Esc 取消")
+            }
             InputMode::RenamePlaylist => ("  重命名 › ", "  Enter 确认 · Esc 取消"),
             InputMode::Normal => unreachable!(),
         };
         left.push(Span::styled(label, t::accent()));
+        // 放不下时显示末尾：正在输入的地方必须看得见
+        let used = str_width(" MIXLY") + str_width(label) + 1;
+        let room = (area.width as usize).saturating_sub(used);
         left.push(Span::styled(
-            app.input_buffer.clone(),
+            tail(&app.input_buffer, room),
             Style::default().fg(t::TEXT()),
         ));
         left.push(Span::styled("▏", Style::default().fg(t::ACCENT())));
@@ -350,7 +356,7 @@ fn hints(ctx: HintCtx) -> &'static [(&'static str, &'static str)] {
         HintCtx::ContextMenu => &[("j/k", "选择"), ("Enter", "执行"), ("Esc", "关闭")],
         HintCtx::Help => &[("j/k", "滚动"), ("?", "关闭")],
         HintCtx::AddPicker => &[("j/k", "选歌单"), ("Enter", "加入"), ("Esc", "取消")],
-        HintCtx::Settings => &[("Enter", "切换优先平台"), ("s/Esc", "关闭")],
+        HintCtx::Settings => &[("j/k", "选择"), ("Enter", "切换"), ("s/Esc", "关闭")],
         HintCtx::Login => &[("i/Esc", "关闭")],
         HintCtx::Parts => &[
             ("j/k", "选 P"),
@@ -1477,14 +1483,30 @@ fn now_playing_lines(
     )
 }
 
-/// 当前行居中的 n 行歌词，行间留空；共 2n-1 行。
+/// 当前歌词行的翻译，正好占它下面那个空行，所以有没有翻译版式都不动。
+fn translation_line(app: &App, width: usize) -> Line<'static> {
+    match app.lyrics.current_translation() {
+        Some(text) if app.show_translation => Line::from(vec![
+            Span::raw("  "),
+            Span::styled(trunc(text, width), t::dim()),
+        ]),
+        _ => Line::raw(""),
+    }
+}
+
+/// 当前行居中的 n 行歌词，行间留空（当前行下面放翻译）；共 2n-1 行。
 ///
 /// 换行过渡（约四分之一秒，只动这几行）：新的当前行从次要色渐变到强调色，刚离开的
 /// 那行反向褪色；正常推进到下一行时，前半程整体停在「还差一格没滚到位」的中间位置，
 /// 看起来像上滑了一格。过渡结束或「减少动态效果」时就是静态的最终版式。
 fn lyric_lines(app: &App, n: usize, width: usize) -> Vec<Line<'static>> {
     if app.lyrics.lines.is_empty() {
-        return vec![Line::from(Span::styled("  （暂无歌词）", t::faint()))];
+        let text = if app.meta_task.is_some() {
+            "  歌词加载中…"
+        } else {
+            "  （暂无歌词）"
+        };
+        return vec![Line::from(Span::styled(text, t::faint()))];
     }
     let cur = app.lyrics.current_index.unwrap_or(0) as isize;
     let half = (n / 2) as isize;
@@ -1533,7 +1555,9 @@ fn lyric_lines(app: &App, n: usize, width: usize) -> Vec<Line<'static>> {
         out.push(Line::raw(""));
     } else {
         for i in (cur - half)..=(cur + half) {
-            if i > cur - half {
+            if i == cur + 1 {
+                out.push(translation_line(app, width));
+            } else if i > cur - half {
                 out.push(Line::raw(""));
             }
             out.push(line_at(i));
@@ -1814,13 +1838,13 @@ fn fmt_date(unix_secs: i64) -> String {
 /// 设置页：切换优先平台，并展示只读代理与音质状态。
 fn draw_settings_overlay(f: &mut Frame, area: Rect, app: &App) -> Option<OverlayZone> {
     let w = 72.min(area.width.saturating_sub(4));
-    let h = 9.min(area.height.saturating_sub(2));
+    let h = 11.min(area.height.saturating_sub(2));
     let rect = centered_rect(area, w, h, 34, 8)?;
     let inner = overlay_block(
         f,
         rect,
         Span::styled(" 设置 ", t::bold_accent()),
-        " Enter 切换优先平台 · s 或 Esc 关闭 ",
+        " j/k 选择 · Enter 切换 · s 或 Esc 关闭 ",
         t::line(),
     );
 
@@ -1829,18 +1853,25 @@ fn draw_settings_overlay(f: &mut Frame, area: Rect, app: &App) -> Option<Overlay
     } else {
         "未启用（直连）"
     };
-    let lines = vec![
-        Line::raw(""),
-        Line::from(vec![
-            Span::styled(" ▸ 优先平台   ", t::bold_accent()),
+    let mut lines = vec![Line::raw("")];
+    for (i, item) in SettingItem::ALL.into_iter().enumerate() {
+        let (mark, label) = if i == app.settings_cursor {
+            (" ▸ ", t::bold_accent())
+        } else {
+            ("   ", t::dim())
+        };
+        lines.push(Line::from(vec![
+            Span::styled(format!("{mark}{}   ", item.label()), label),
             Span::styled(
-                app.prefer.label_zh(),
+                cell(item.value(app), 8),
                 Style::default()
                     .fg(t::SAGE_DEEP())
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::styled("  （Enter 切换 qq → netease → bilibili）", t::faint()),
-        ]),
+            Span::styled(item.hint(), t::faint()),
+        ]));
+    }
+    lines.extend([
         Line::raw(""),
         Line::from(Span::styled(
             format!("   代理 {proxy} · 音质 {}（只读）", app.quality.as_str()),
@@ -1851,7 +1882,7 @@ fn draw_settings_overlay(f: &mut Frame, area: Rect, app: &App) -> Option<Overlay
             "   登录/退出请在 TUI 外执行 mixly login/logout --platform <平台>",
             t::faint(),
         )),
-    ];
+    ]);
     f.render_widget(Paragraph::new(lines), inner);
 
     Some(OverlayZone {
@@ -1864,12 +1895,13 @@ fn draw_settings_overlay(f: &mut Frame, area: Rect, app: &App) -> Option<Overlay
 // ── 帮助浮层（? / F1 打开，? 或 Esc 关闭）──────────────────────────────────
 
 /// 全部快捷键：每行左右两组（按键, 说明）。宽屏按两栏排，窄屏拆成单列。
-const HELP_ROWS: [(&str, &str, &str, &str); 14] = [
+const HELP_ROWS: [(&str, &str, &str, &str); 15] = [
     ("j / k", "上下移动", "/", "搜索三平台"),
     ("Tab / ]", "切歌单/搜索源/分P焦点", "a", "选歌单加入"),
     ("[", "反向切歌单/搜索源", "Ctrl+a", "整个视频选歌单加入"),
     ("d / x", "删歌 / 删歌单(二确认)", "右键", "上下文菜单"),
     ("Enter", "播放选中", "Ctrl+↑↓", "歌单内调序"),
+    ("o / e", "下一首播放 / 加入队列", "t", "显示 / 隐藏歌词翻译"),
     ("空格", "暂停/继续（可点击）", "u", "播放队列浮层"),
     ("n / b", "下一首/上一首", "p", "分 P 面板"),
     (
@@ -1879,9 +1911,9 @@ const HELP_ROWS: [(&str, &str, &str, &str); 14] = [
         "循环模式（可点/右键选）",
     ),
     ("+ / -", "音量 ±5（可点音量格）", "v", "列表 / 播放页"),
-    ("i", "登录状态", "s", "设置（优先平台）"),
+    ("i", "登录状态", "s", "设置（平台/响度/翻译）"),
     ("双击", "播放歌曲/分P", "单击", "选中歌曲/分P/标签"),
-    ("滚轮", "滚动列表", "c / r", "新建 / 重命名歌单"),
+    ("滚轮", "滚动列表", "c / r", "新建(可贴链接)/重命名"),
     (
         "粘贴",
         "输入框内多行并成一行",
@@ -2082,6 +2114,26 @@ fn fmt_ms(ms: Option<u64>) -> String {
 
 fn str_width(s: &str) -> usize {
     UnicodeWidthStr::width(s)
+}
+
+/// 截到 `max` 宽，保留末尾（前面用「…」代替）。
+fn tail(s: &str, max: usize) -> String {
+    if str_width(s) <= max {
+        return s.to_string();
+    }
+    let mut start = s.len();
+    let mut used = 1; // 「…」
+    for (i, c) in s.char_indices().rev() {
+        used += c.width().unwrap_or(0);
+        if used > max {
+            break;
+        }
+        start = i;
+    }
+    if max == 0 {
+        return String::new();
+    }
+    format!("…{}", &s[start..])
 }
 
 /// 按终端列宽截断，超出补 `…`。
@@ -2570,6 +2622,29 @@ mod tests {
             slide: true,
         });
         assert_eq!(line_texts(&lyric_lines(&app, 1, 40)), ["第3行"]);
+    }
+
+    /// 翻译只占当前行下面的空行：开关翻译不改变行数，也不挪动别的行。
+    #[test]
+    fn translation_fills_the_gap_below_the_current_line() {
+        let mut app = demo_app();
+        app.lyrics = LyricsState {
+            lines: (0..4).map(|i| (i as f64, format!("line{i}"))).collect(),
+            translations: vec![None, Some("第一行".into()), None, None],
+            current_index: Some(1),
+        };
+        assert_eq!(
+            line_texts(&lyric_lines(&app, 3, 40)),
+            ["line0", "", "line1", "第一行", "line2"]
+        );
+        app.show_translation = false;
+        assert_eq!(
+            line_texts(&lyric_lines(&app, 3, 40)),
+            ["line0", "", "line1", "", "line2"]
+        );
+        app.show_translation = true;
+        app.lyrics.current_index = Some(2);
+        assert_eq!(line_texts(&lyric_lines(&app, 3, 40))[3], "", "这行没有翻译");
     }
 
     /// 切曲：两种视图里曲目信息都从底色扫入，其余格子（含封面）不动，结束后与静态一致。
@@ -3096,6 +3171,20 @@ mod tests {
                 println!("{}", line.trim_end());
             }
         }
+    }
+
+    #[test]
+    fn long_input_keeps_its_end_visible() {
+        assert_eq!(tail("abc", 5), "abc");
+        assert_eq!(tail("abcdef", 4), "…def");
+        assert_eq!(tail("一二三", 5), "…二三");
+        assert_eq!(tail("一二三", 4), "…三");
+        assert_eq!(tail("abc", 0), "");
+        let mut app = demo_app();
+        app.input_mode = InputMode::CreatePlaylist;
+        app.input_buffer = format!("https://music.163.com/{}?id=42", "x".repeat(200));
+        let (_, text) = render(&mut app, 80, 24);
+        assert!(text.lines().next().unwrap().contains("?id=42▏"));
     }
 
     #[test]

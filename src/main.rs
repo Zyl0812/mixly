@@ -1437,6 +1437,7 @@ async fn cmd_tui(
             prefer,
             quality: mixly::quality_from_config(cfg),
             ui: cfg.ui.clone(),
+            normalize: cfg.player.normalize,
         },
         &mut session,
     )

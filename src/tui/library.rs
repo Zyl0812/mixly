@@ -1,10 +1,12 @@
 //! 歌单操作：加歌、删歌、调序，以及歌单的新建 / 重命名 / 删除。
 
+use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::Result;
 
-use super::app::{App, FocusPane, InputMode, TuiDeps};
+use super::app::{App, BgMsg, FocusPane, InputMode, TuiDeps};
+use crate::api::OnlinePlaylist;
 use crate::models::Song;
 use crate::playlist::{locate_song, PlaylistStore};
 
@@ -195,6 +197,48 @@ pub(super) fn create_playlist(app: &mut App, deps: &TuiDeps, name: &str) {
     }
 }
 
+/// 新建歌单时粘贴的是分享链接：后台取回歌单，取到再存。
+pub(super) fn start_import(app: &mut App, deps: &TuiDeps, link: String) {
+    if app.import_task.is_some() {
+        app.status_message = "上一个歌单还在导入，请稍等".into();
+        return;
+    }
+    app.status_message = "正在导入歌单…".into();
+    let api = Arc::clone(&deps.api);
+    let tx = app.bg_tx.clone();
+    app.import_task = Some(tokio::spawn(async move {
+        let result = api.online_playlist(&link).await;
+        let _ = tx.send(BgMsg::Imported(result.map_err(|e| format!("{e:#}"))));
+    }));
+}
+
+/// 在线歌单取回来了：存成本地歌单并切过去（正在看搜索结果时不打断）。
+pub(super) fn apply_import(
+    app: &mut App,
+    store: &PlaylistStore,
+    result: Result<OnlinePlaylist, String>,
+) {
+    app.import_task = None;
+    let saved = result.and_then(|online| {
+        store
+            .import(&online.name, online.songs)
+            .map_err(|e| format!("{e:#}"))
+    });
+    let pl = match saved {
+        Ok(pl) => pl,
+        Err(e) => {
+            app.status_message = format!("导入失败: {e}");
+            return;
+        }
+    };
+    reload_playlists(app, store);
+    if let Some(pos) = app.playlists.iter().position(|p| p.id == pl.id) {
+        app.playlist_cursor = pos;
+        app.song_cursor = 0;
+    }
+    app.status_message = format!("已导入「{}」（{} 首）", pl.name, pl.songs.len());
+}
+
 /// r：重命名当前歌单。光标按 id 跟随，避免列表顺序变化后串位。
 pub(super) fn rename_current_playlist(app: &mut App, deps: &TuiDeps, new_name: &str) {
     let Some(pl) = app.playlists.get(app.playlist_cursor) else {
@@ -291,6 +335,26 @@ mod tests {
         other.remove_at("B", 1).unwrap();
         sync_playlists(&mut app, &store);
         assert_eq!(app.selected_song().unwrap().id, "2");
+    }
+
+    #[test]
+    fn imported_playlist_is_saved_and_selected() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = PlaylistStore::new(dir.path()).unwrap();
+        store.create("A").unwrap();
+        let mut app = App::new(Vec::new(), Platform::Qq, Quality::default());
+        reload_playlists(&mut app, &store);
+        let online = OnlinePlaylist {
+            platform: Platform::Qq,
+            name: "夜里".into(),
+            songs: vec![song("1"), song("2")],
+        };
+        apply_import(&mut app, &store, Ok(online));
+        assert_eq!(app.playlists[app.playlist_cursor].name, "夜里");
+        assert_eq!(app.selected_song().unwrap().id, "1");
+        apply_import(&mut app, &store, Err("没有权限".into()));
+        assert!(app.status_message.contains("没有权限"));
+        assert_eq!(app.playlists.len(), 2);
     }
 
     /// 歌单目录读不出来时保留界面上的内容，并把原因说出来。

@@ -26,6 +26,42 @@ pub struct SourceSlot {
     pub platform: Platform,
     pub status: SourceStatus,
     pub songs: Vec<Song>,
+    /// 每一页在 `songs` 里的结束下标；长度就是已经取到的页数
+    pub page_ends: Vec<usize>,
+    /// 后面已经没有新结果了
+    pub exhausted: bool,
+}
+
+impl SourceSlot {
+    fn new(platform: Platform, status: SourceStatus) -> Self {
+        Self {
+            platform,
+            status,
+            songs: Vec::new(),
+            page_ends: Vec::new(),
+            exhausted: false,
+        }
+    }
+
+    fn page(&self, n: usize) -> &[Song] {
+        let Some(&end) = self.page_ends.get(n) else {
+            return &[];
+        };
+        let start = n.checked_sub(1).map_or(0, |prev| self.page_ends[prev]);
+        &self.songs[start..end]
+    }
+
+    /// 收下一页。平台翻页时常混进前面出现过的歌，去重后什么都不剩就算到底了。
+    fn push_page(&mut self, songs: Vec<Song>) {
+        for song in songs {
+            if !self.songs.iter().any(|s| s.id == song.id) {
+                self.songs.push(song);
+            }
+        }
+        let start = self.page_ends.last().copied().unwrap_or(0);
+        self.exhausted = self.songs.len() == start;
+        self.page_ends.push(self.songs.len());
+    }
 }
 
 /// 后台搜索任务的回传。
@@ -62,27 +98,38 @@ impl SearchSession {
         };
         self.sources = music
             .into_iter()
-            .map(|platform| SourceSlot {
-                platform,
-                status: SourceStatus::Pending,
-                songs: Vec::new(),
-            })
+            .map(|platform| SourceSlot::new(platform, SourceStatus::Pending))
             .collect();
-        self.sources.push(SourceSlot {
-            platform: Platform::Bilibili,
-            status: if bilibili_logged_in {
+        self.sources.push(SourceSlot::new(
+            Platform::Bilibili,
+            if bilibili_logged_in {
                 SourceStatus::Pending
             } else {
                 SourceStatus::Skipped
             },
-            songs: Vec::new(),
-        });
+        ));
         let launch = self
             .sources
             .iter()
             .filter(|s| s.status == SourceStatus::Pending)
             .map(|s| s.platform)
             .collect();
+        (self.generation, launch)
+    }
+
+    /// 给某个标签页取下一页，返回 (代际, 要请求的平台与页码)。还有平台没回来、
+    /// 或都已经到底时返回空列表。第一页就失败的平台不在这里重试（重新搜索即可）。
+    pub fn begin_more(&mut self, tab: SearchTab) -> (u64, Vec<(Platform, u64)>) {
+        let mut launch = Vec::new();
+        if !self.tab_pending(tab) {
+            for slot in self.sources.iter_mut().filter(|s| in_tab(s, tab)) {
+                if slot.exhausted || slot.page_ends.is_empty() {
+                    continue;
+                }
+                slot.status = SourceStatus::Pending;
+                launch.push((slot.platform, slot.page_ends.len() as u64 + 1));
+            }
+        }
         (self.generation, launch)
     }
 
@@ -101,7 +148,7 @@ impl SearchSession {
         };
         match reply.result {
             Ok(songs) => {
-                slot.songs = songs;
+                slot.push_page(songs);
                 slot.status = SourceStatus::Done;
             }
             Err(e) => slot.status = SourceStatus::Failed(e),
@@ -154,14 +201,18 @@ impl SearchSession {
             .collect()
     }
 
-    /// 按固定的平台顺序合并出两个标签页的列表。与到达顺序无关：
-    /// 慢的优先平台回来后仍然排在快的平台前面，和原来「全部等齐再拼」的结果一致。
+    /// 合并出两个标签页的列表：先按页、页内按固定的平台顺序，与到达顺序无关。
+    /// 慢的优先平台回来后仍排在快的平台前面；翻页的新结果总是接在列表末尾。
     pub fn results(&self) -> SearchResults {
         let mut out = SearchResults::default();
-        for slot in &self.sources {
-            match slot.platform {
-                Platform::Bilibili => out.bilibili.extend(slot.songs.iter().cloned()),
-                _ => out.music.extend(slot.songs.iter().cloned()),
+        let pages = self.sources.iter().map(|s| s.page_ends.len()).max();
+        for page in 0..pages.unwrap_or(0) {
+            for slot in &self.sources {
+                let list = match slot.platform {
+                    Platform::Bilibili => &mut out.bilibili,
+                    _ => &mut out.music,
+                };
+                list.extend_from_slice(slot.page(page));
             }
         }
         out
@@ -169,11 +220,14 @@ impl SearchSession {
 
     /// 某个标签页下属的平台里是否还有在等的。
     pub fn tab_pending(&self, tab: SearchTab) -> bool {
-        self.sources.iter().any(|s| {
-            s.status == SourceStatus::Pending
-                && (s.platform == Platform::Bilibili) == (tab == SearchTab::Bilibili)
-        })
+        self.sources
+            .iter()
+            .any(|s| s.status == SourceStatus::Pending && in_tab(s, tab))
     }
+}
+
+fn in_tab(slot: &SourceSlot, tab: SearchTab) -> bool {
+    (slot.platform == Platform::Bilibili) == (tab == SearchTab::Bilibili)
 }
 
 /// 默认落在有结果的标签页上：音乐优先，音乐为空而 B 站有结果才落 B 站。
@@ -326,6 +380,43 @@ mod tests {
         assert_eq!(s.failed(), vec![Platform::Qq]);
         assert_eq!(ids(&s.results().music), ["netease:n1"]);
         assert_eq!(s.progress(), (2, 3));
+    }
+
+    /// 翻页：新结果接在末尾、去重；没有新歌就到底，不再请求；一页失败不丢已有结果。
+    #[test]
+    fn more_pages_append_and_stop_when_exhausted() {
+        let mut s = SearchSession::default();
+        let (generation, _) = s.begin("晴天", Platform::Qq, true);
+        assert!(s.begin_more(SearchTab::Music).1.is_empty(), "首页还没回来");
+        s.accept(reply(generation, Platform::Qq, &["q1", "q2"]));
+        s.accept(reply(generation, Platform::Netease, &["n1"]));
+        s.accept(reply(generation, Platform::Bilibili, &["BV1"]));
+
+        let (same, launch) = s.begin_more(SearchTab::Music);
+        assert_eq!(same, generation);
+        assert_eq!(launch, vec![(Platform::Qq, 2), (Platform::Netease, 2)]);
+        assert!(s.begin_more(SearchTab::Music).1.is_empty(), "不重复请求");
+        // 网易云先到，QQ 后到且混进了重复的歌
+        s.accept(reply(generation, Platform::Netease, &["n2"]));
+        s.accept(reply(generation, Platform::Qq, &["q2", "q3"]));
+        assert_eq!(
+            ids(&s.results().music),
+            ["qq:q1", "qq:q2", "netease:n1", "qq:q3", "netease:n2"]
+        );
+
+        // QQ 到底了，网易云这一页失败：下次只再试网易云的同一页
+        s.begin_more(SearchTab::Music);
+        s.accept(reply(generation, Platform::Qq, &["q1"]));
+        s.accept(SearchReply {
+            generation,
+            platform: Platform::Netease,
+            result: Err("超时".into()),
+        });
+        assert_eq!(s.results().music.len(), 5);
+        assert_eq!(
+            s.begin_more(SearchTab::Music).1,
+            vec![(Platform::Netease, 3)]
+        );
     }
 
     #[test]

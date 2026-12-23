@@ -14,9 +14,9 @@ use super::events::{
     paste_to_single_line, push_input, AppEvent, Input, InputReader, INPUT_MAX_CHARS,
 };
 use super::library::{
-    close_add_picker, confirm_add_picker, create_playlist, delete_current_playlist,
+    apply_import, close_add_picker, confirm_add_picker, create_playlist, delete_current_playlist,
     delete_selected_song, move_selected_song, open_add_picker, reload_playlists,
-    rename_current_playlist, sync_playlists,
+    rename_current_playlist, start_import, sync_playlists,
 };
 use super::motion;
 use super::playback::{
@@ -26,10 +26,13 @@ use super::playback::{
 };
 use super::resume::{self, ResumeSaver};
 use super::search::{default_tab, relocate_cursor, SearchReply, SearchSession};
+use super::settings::{self, SettingItem};
 use super::term::TerminalGuard;
 use super::ui;
-use crate::api::{bilibili_part_song, ApiClient, VideoParts};
-use crate::config::{load_config, save_config, AppPaths, ProxyDecision, UiConfig};
+use crate::api::{
+    bilibili_part_song, looks_like_playlist_link, ApiClient, OnlinePlaylist, VideoParts,
+};
+use crate::config::{AppPaths, ProxyDecision, UiConfig};
 use crate::models::{
     LoginState, LyricsState, Platform, PlatformLoginInfo, PlayMode, Playlist, Quality, Song,
 };
@@ -292,6 +295,8 @@ pub enum BgMsg {
     Cover(CoverReply),
     /// 当前曲目的歌词与元数据
     Meta(SongMeta),
+    /// 从分享链接取回的在线歌单
+    Imported(Result<OnlinePlaylist, String>),
     /// 编码好的 sixel 封面
     Sixel(SixelReply),
 }
@@ -384,8 +389,16 @@ pub struct App {
     pub saver: ResumeSaver,
     /// 切歌世代计数：每次发起新加载 +1；任务完成时代号若已过期（用户又切了别的歌）就丢弃结果
     pub load_generation: u64,
-    /// s 切换：设置浮层（优先平台 / 代理状态）
+    /// s 切换：设置浮层
     pub show_settings: bool,
+    /// 设置浮层里选中的项
+    pub settings_cursor: usize,
+    /// 响度均衡是否开着
+    pub normalize: bool,
+    /// 是否显示歌词翻译
+    pub show_translation: bool,
+    /// 进行中的在线歌单导入
+    pub import_task: Option<tokio::task::JoinHandle<()>>,
     /// 运行中的搜索优先平台（设置页可改，并写回配置文件）
     pub prefer: Platform,
     /// ? 切换：快捷键浮层
@@ -488,6 +501,10 @@ impl App {
             saver: ResumeSaver::default(),
             load_generation: 0,
             show_settings: false,
+            settings_cursor: 0,
+            normalize: false,
+            show_translation: true,
+            import_task: None,
             prefer,
             show_help: false,
             help_scroll: 0,
@@ -533,6 +550,7 @@ impl App {
             || self.search.pending() > 0
             || self.parts_pending.is_some()
             || self.login_task.is_some()
+            || self.import_task.is_some()
     }
 
     /// 动效是否可以启动：没开「减少动态效果」且窗口在前台。
@@ -590,6 +608,11 @@ impl App {
 
 /// 快照使用 mpv 常连通道。动画额外绘制的帧复用最近一次快照。
 const SNAPSHOT_INTERVAL: Duration = Duration::from_millis(200);
+
+const CREATE_PLAYLIST_HINT: &str = "输入新歌单名称，或粘贴网易云 / QQ 歌单链接直接导入";
+
+/// 每个平台每页取多少条搜索结果
+const SEARCH_PAGE_SIZE: u64 = 15;
 
 /// 单个平台搜索的等待上限：超过就标记失败，不让状态栏一直转。
 const SEARCH_TIMEOUT: Duration = Duration::from_secs(20);
@@ -707,6 +730,8 @@ pub struct TuiDeps {
     pub quality: Quality,
     /// 观感配置：减少动态效果、封面出图方式
     pub ui: UiConfig,
+    /// 播放器启动时是否已开响度均衡
+    pub normalize: bool,
 }
 
 pub async fn run_tui(deps: TuiDeps) -> Result<()> {
@@ -738,6 +763,8 @@ pub async fn run_tui_in_session(deps: TuiDeps, session: &mut Session) -> Result<
     app.login_qq = deps.api.is_logged_in(Platform::Qq);
     app.login_bilibili = deps.api.is_logged_in(Platform::Bilibili);
     app.reduce_motion = deps.ui.reduce_motion;
+    app.show_translation = deps.ui.lyric_translation;
+    app.normalize = deps.normalize;
     // 要读标准输入等终端应答，必须赶在 run_loop 开始读事件之前
     app.cover = cover::detect(
         &deps.ui.cover,
@@ -756,6 +783,9 @@ pub async fn run_tui_in_session(deps: TuiDeps, session: &mut Session) -> Result<
     // 在途的后台请求不再需要；终端上若放着图形协议的封面也一并撤掉
     abort_search_tasks(&mut app);
     cancel_parts_request(&mut app);
+    if let Some(task) = app.import_task.take() {
+        task.abort();
+    }
     app.cover.cancel_pending();
     let _ = app.cover.clear_graphics(terminal.backend_mut());
     guard.restore()?;
@@ -813,7 +843,11 @@ async fn run_loop(
 
         // 搜索 / 分 P / 封面的后台回复：到一个收一个，过期的在各自的 apply 里丢弃。
         while let Ok(msg) = app.bg_rx.try_recv() {
-            apply_bg(app, msg);
+            match msg {
+                // 要落盘，得拿到歌单存储
+                BgMsg::Imported(result) => apply_import(app, &deps.store, result),
+                msg => apply_bg(app, msg),
+            }
         }
 
         // 切歌加载在后台跑，拿到播放链接后写回播放状态。
@@ -1026,6 +1060,9 @@ async fn handle_event(app: &mut App, deps: &TuiDeps, input: Input) -> Flow {
                     app.input_mode = InputMode::Normal;
                     app.input_buffer.clear();
                     match mode {
+                        InputMode::CreatePlaylist if looks_like_playlist_link(&name) => {
+                            start_import(app, deps, name);
+                        }
                         InputMode::CreatePlaylist => create_playlist(app, deps, &name),
                         InputMode::RenamePlaylist => rename_current_playlist(app, deps, &name),
                         _ => unreachable!(),
@@ -1131,13 +1168,17 @@ async fn handle_event(app: &mut App, deps: &TuiDeps, input: Input) -> Flow {
         return Flow::Continue;
     }
 
-    // 设置浮层打开即持焦点：Enter 切换优先平台，Esc / s 关闭。
+    // 设置浮层打开即持焦点：j/k 选择，Enter 切换，Esc / s 关闭。
     if app.show_settings {
         match ev {
             AppEvent::Quit => return Flow::Quit,
             AppEvent::Escape => app.show_settings = false,
             AppEvent::ToggleSettings => app.show_settings = false,
-            AppEvent::Enter => cycle_prefer(app),
+            AppEvent::Up => app.settings_cursor = app.settings_cursor.saturating_sub(1),
+            AppEvent::Down => {
+                app.settings_cursor = (app.settings_cursor + 1).min(SettingItem::ALL.len() - 1);
+            }
+            AppEvent::Enter => settings::change_selected(app, deps).await,
             _ => {}
         }
         if let Some(err) = app.error.take() {
@@ -1267,6 +1308,8 @@ async fn handle_event(app: &mut App, deps: &TuiDeps, input: Input) -> Flow {
                         app.search_cursor_manual = true;
                         if app.search_cursor + 1 < app.search_active().len() {
                             app.search_cursor += 1;
+                        } else {
+                            load_more_results(app, deps);
                         }
                     }
                 }
@@ -1331,6 +1374,7 @@ async fn handle_event(app: &mut App, deps: &TuiDeps, input: Input) -> Flow {
         AppEvent::ToggleParts => toggle_parts(app, deps),
         AppEvent::PlayNext => queue_selected(app, deps, true),
         AppEvent::Enqueue => queue_selected(app, deps, false),
+        AppEvent::ToggleTranslation => settings::toggle_translation(app),
         AppEvent::VolumeUp => nudge_volume(app, deps, 5.0).await,
         AppEvent::VolumeDown => nudge_volume(app, deps, -5.0).await,
         AppEvent::SeekForward => nudge_seek(app, deps, 5.0).await,
@@ -1344,7 +1388,7 @@ async fn handle_event(app: &mut App, deps: &TuiDeps, input: Input) -> Flow {
         AppEvent::CreatePlaylist => {
             app.input_mode = InputMode::CreatePlaylist;
             app.input_buffer.clear();
-            app.status_message = "输入新歌单名称，Enter 确认，Esc 取消".into();
+            app.status_message = CREATE_PLAYLIST_HINT.into();
         }
         AppEvent::RenamePlaylist => {
             if let Some(pl) = app.playlists.get(app.playlist_cursor) {
@@ -1399,6 +1443,7 @@ fn apply_bg(app: &mut App, msg: BgMsg) {
             app.cover.accept(reply);
         }
         BgMsg::Meta(meta) => receive_meta(app, meta),
+        BgMsg::Imported(_) => unreachable!("事件循环里已处理"),
         BgMsg::Sixel(reply) => app.cover.accept_sixel(reply),
     }
 }
@@ -1455,23 +1500,45 @@ fn start_search(app: &mut App, deps: &TuiDeps, keyword: &str) {
     app.focus = FocusPane::Search;
     app.view = ViewMode::List;
     app.status_message = format!("搜索「{keyword}」中…");
-    for platform in launch {
+    let first_page = launch.into_iter().map(|platform| (platform, 1)).collect();
+    spawn_searches(app, deps, generation, first_page);
+}
+
+/// 光标已经在搜索结果末尾还往下走：取下一页接在后面。
+fn load_more_results(app: &mut App, deps: &TuiDeps) {
+    if app.search.keyword.is_empty() || app.search_active().is_empty() {
+        return;
+    }
+    let (generation, launch) = app.search.begin_more(app.search_tab);
+    if launch.is_empty() {
+        if !app.search.tab_pending(app.search_tab) {
+            app.status_message = "没有更多结果了".into();
+        }
+        return;
+    }
+    app.status_message = format!("正在加载「{}」的更多结果…", app.search.keyword);
+    spawn_searches(app, deps, generation, launch);
+}
+
+/// 每个平台各起一个后台请求，结果经 `bg_tx` 送回。
+fn spawn_searches(app: &mut App, deps: &TuiDeps, generation: u64, requests: Vec<(Platform, u64)>) {
+    for (platform, page) in requests {
         let api = Arc::clone(&deps.api);
         let tx = app.bg_tx.clone();
-        let kw = keyword.to_string();
+        let kw = app.search.keyword.clone();
         app.search_tasks.push(tokio::spawn(async move {
-            let result =
-                match tokio::time::timeout(SEARCH_TIMEOUT, api.search(platform, &kw, 15)).await {
-                    Ok(Ok(songs)) => Ok(songs),
-                    Ok(Err(e)) => {
-                        warn!(%platform, error = %e, "search platform failed");
-                        Err(e.to_string())
-                    }
-                    Err(_) => {
-                        warn!(%platform, "search platform timed out");
-                        Err("超时".to_string())
-                    }
-                };
+            let request = api.search_page(platform, &kw, SEARCH_PAGE_SIZE, page);
+            let result = match tokio::time::timeout(SEARCH_TIMEOUT, request).await {
+                Ok(Ok(songs)) => Ok(songs),
+                Ok(Err(e)) => {
+                    warn!(%platform, error = %e, "search platform failed");
+                    Err(e.to_string())
+                }
+                Err(_) => {
+                    warn!(%platform, "search platform timed out");
+                    Err("超时".to_string())
+                }
+            };
             let _ = tx.send(BgMsg::Search(SearchReply {
                 generation,
                 platform,
@@ -1587,37 +1654,6 @@ fn close_parts(app: &mut App) {
     app.parts = None;
     app.parts_cursor = 0;
     app.parts_focused = false;
-}
-
-/// 优先平台：qq → netease → bilibili 循环，立即写入配置文件并更新运行中的 prefer
-/// （影响后续搜索排序）。写文件失败就不改运行值，两者保持一致。
-fn cycle_prefer(app: &mut App) {
-    let next = match app.prefer {
-        Platform::Qq => Platform::Netease,
-        Platform::Netease => Platform::Bilibili,
-        // Local 不是合法的优先平台（配置层面只允许三选一），按 QQ 处理
-        Platform::Bilibili | Platform::Local => Platform::Qq,
-    };
-    match persist_prefer(next) {
-        Ok(()) => {
-            app.prefer = next;
-            app.status_message = format!("搜索优先已切换为「{}」并写入配置", next.label_zh());
-        }
-        Err(e) => app.error = Some(format!("写入配置失败: {e:#}")),
-    }
-}
-
-/// 与 CLI `config prefer` 相同的落盘逻辑：读出现有配置、改 preferred_platform、写回。
-fn persist_prefer(p: Platform) -> Result<()> {
-    let paths = AppPaths::discover()?;
-    let mut cfg = load_config(&paths.config_file)?;
-    cfg.general.preferred_platform = match p {
-        Platform::Qq => "qq".into(),
-        Platform::Netease => "netease".into(),
-        Platform::Bilibili => "bilibili".into(),
-        Platform::Local => anyhow::bail!("优先平台只能是 qq、netease 或 bilibili"),
-    };
-    save_config(&paths.config_file, &cfg)
 }
 
 /// 作废进行中的分 P 请求（关闭、换歌、重新发起时）。请求号前进后，
@@ -1761,7 +1797,19 @@ async fn handle_mouse(app: &mut App, deps: &TuiDeps, ev: &AppEvent) -> bool {
         AppEvent::MouseMove { .. } => {}
         AppEvent::MouseDown { .. } => handle_mouse_down(app, deps, x, y).await,
         AppEvent::MouseRightDown { .. } => handle_right_down(app, x, y),
-        AppEvent::MouseWheel { lines, .. } => handle_wheel(app, x, y, lines),
+        AppEvent::MouseWheel { lines, .. } => {
+            let before = app.search_cursor;
+            let over_list = !app
+                .hits
+                .overlays
+                .iter()
+                .any(|z| z.rect.contains(Position::new(x, y)));
+            handle_wheel(app, x, y, lines);
+            // 已经在最后一条还往下滚：取下一页
+            if lines > 0 && over_list && app.searching() && app.search_cursor == before {
+                load_more_results(app, deps);
+            }
+        }
         // 按住进度条拖动：节流 seek（y 可能拖出条所在行，照常跟手）
         AppEvent::MouseDrag { .. } => {
             if let Some(last) = app.drag_seek {
@@ -1878,7 +1926,7 @@ async fn run_menu_action(app: &mut App, deps: &TuiDeps) {
         MenuAction::CreatePlaylist => {
             app.input_mode = InputMode::CreatePlaylist;
             app.input_buffer.clear();
-            app.status_message = "输入新歌单名称，Enter 确认，Esc 取消".into();
+            app.status_message = CREATE_PLAYLIST_HINT.into();
         }
         MenuAction::RenamePlaylist => {
             if let Some(pl) = app.playlists.get(app.playlist_cursor) {

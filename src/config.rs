@@ -49,6 +49,13 @@ pub struct UiConfig {
     /// sextant（六分块字符格，更细）| kitty（kitty 图形协议）| sixel | off（始终用内置 Logo）
     #[serde(default = "default_cover")]
     pub cover: String,
+    /// 播放页在当前歌词行下面显示翻译（平台有翻译时）
+    #[serde(default = "default_true")]
+    pub lyric_translation: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 fn default_cover() -> String {
@@ -60,6 +67,7 @@ impl Default for UiConfig {
         Self {
             reduce_motion: false,
             cover: default_cover(),
+            lyric_translation: true,
         }
     }
 }

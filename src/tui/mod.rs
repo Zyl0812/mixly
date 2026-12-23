@@ -9,6 +9,7 @@ mod motion;
 mod playback;
 mod resume;
 mod search;
+mod settings;
 mod term;
 pub mod theme;
 mod ui;
