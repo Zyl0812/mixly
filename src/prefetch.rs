@@ -1,9 +1,10 @@
 //! 播放预取：进度 ≥70% 或剩余 ≤18s 时预解析并下载下一首到临时文件。
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, Context, Result};
 use futures_util::StreamExt;
 use tokio::io::AsyncWriteExt;
 use tracing::{info, warn};
@@ -42,7 +43,7 @@ pub fn should_prefetch(time_pos: f64, duration: f64) -> bool {
     progress >= PREFETCH_PROGRESS_THRESHOLD || remain <= PREFETCH_REMAIN_SECS
 }
 
-/// 是否允许整段预取。Bilibili 视频时长不可控且只需在线流式播放，永远跳过。
+/// 是否允许整段下载。Bilibili 视频时长不可控且只需在线流式播放，永远不整段下载。
 pub fn prefetchable(platform: Platform) -> bool {
     platform != Platform::Bilibili
 }
@@ -107,15 +108,20 @@ pub async fn prefetch_song(
         });
     }
 
-    // Bilibili 不做整段预取：调用方应先按 prefetchable() 跳过，这里兜底
-    if !prefetchable(song.platform) {
-        bail!("平台 {} 不支持整段预取，将实时流式播放", song.platform);
-    }
-
     let mut track = api
         .resolve_track(song)
         .await
         .with_context(|| format!("预取解析链接失败 {}", song.display_line()))?;
+
+    // Bilibili 不整段下载，只提前拿好链接；切歌时省掉解析，音频仍按需流式播放
+    if !prefetchable(song.platform) {
+        return Ok(PrefetchedTrack {
+            song: song.clone(),
+            track,
+            cache_path: PathBuf::new(),
+            ephemeral: false,
+        });
+    }
 
     let path = temp_cache_path(song);
     if let Some(parent) = path.parent() {
@@ -151,10 +157,13 @@ fn temp_cache_path(song: &Song) -> PathBuf {
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
         .collect();
+    // 带序号：同一首歌连着排两次时，不能把正在播的那份缓存覆盖掉
+    static SEQ: AtomicU32 = AtomicU32::new(0);
     let name = format!(
-        "{}-{safe_id}-{}.bin",
+        "{}-{safe_id}-{}-{}.bin",
         song.platform.as_str(),
-        std::process::id()
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
     );
     dir.push(name);
     dir

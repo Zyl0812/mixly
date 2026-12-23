@@ -291,11 +291,23 @@ impl MpvPlayer {
     }
 
     pub async fn loadfile(&mut self, url: &str) -> Result<()> {
-        self.request(
-            json!(["loadfile", url, "replace"]),
-            ReplyAction::ResetPlayback,
-        )
-        .await?;
+        self.loadfile_at(url, 0.0).await
+    }
+
+    /// 从 `start` 秒处开始播。起点作为该文件的加载选项交给 mpv：loadfile 之后马上 seek
+    /// 会因为文件还没打开而失败。用具名参数，避开 0.38 前后 loadfile 位置参数的差异。
+    pub async fn loadfile_at(&mut self, url: &str, start: f64) -> Result<()> {
+        let command = if start.is_finite() && start > 0.0 {
+            json!({
+                "name": "loadfile",
+                "url": url,
+                "flags": "replace",
+                "options": { "start": format!("{start:.3}") },
+            })
+        } else {
+            json!(["loadfile", url, "replace"])
+        };
+        self.request(command, ReplyAction::ResetPlayback).await?;
         self.last_url = Some(url.to_string());
         Ok(())
     }

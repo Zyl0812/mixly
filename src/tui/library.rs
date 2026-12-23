@@ -4,8 +4,59 @@ use std::time::Instant;
 
 use anyhow::Result;
 
-use super::app::{App, FocusPane, TuiDeps};
+use super::app::{App, FocusPane, InputMode, TuiDeps};
 use crate::models::Song;
+use crate::playlist::{locate_song, PlaylistStore};
+
+/// 重新读取歌单，光标按歌单 id 和选中的歌跟随，不因为列表变化而跳走。
+pub(super) fn reload_playlists(app: &mut App, store: &PlaylistStore) {
+    app.playlists_revision = store.revision();
+    let loaded = match store.load_all() {
+        Ok(loaded) => loaded,
+        Err(e) => {
+            // 保留界面上已有的内容，别让用户以为歌单没了
+            app.error = Some(format!("歌单读取失败: {e:#}"));
+            return;
+        }
+    };
+    if let Some(bad) = loaded.broken.first() {
+        app.error = Some(format!(
+            "歌单「{}」读取失败，文件仍在 {}",
+            bad.name,
+            bad.path.display()
+        ));
+    }
+    let old = app.playlists.get(app.playlist_cursor);
+    let selected = old.map(|p| p.id.clone());
+    let song = old.and_then(|p| p.songs.get(app.song_cursor)).cloned();
+    app.playlists = loaded.playlists;
+    let found = selected.and_then(|id| app.playlists.iter().position(|p| p.id == id));
+    if found.is_none() {
+        app.song_cursor = 0;
+    }
+    app.playlist_cursor = found.unwrap_or_else(|| {
+        app.playlist_cursor
+            .min(app.playlists.len().saturating_sub(1))
+    });
+    let songs = app
+        .playlists
+        .get(app.playlist_cursor)
+        .map_or(&[][..], |p| &p.songs);
+    app.song_cursor = song
+        .and_then(|song| locate_song(songs, app.song_cursor, &song))
+        .unwrap_or_else(|| app.song_cursor.min(songs.len().saturating_sub(1)));
+}
+
+/// 别的进程（通常是 agent 调的 CLI）改过歌单就跟着刷新。
+/// 浮层或输入框开着时先不动：它们正按下标指着某个歌单，等关掉再刷新。
+pub(super) fn sync_playlists(app: &mut App, store: &PlaylistStore) {
+    let editing = app.context_menu.is_some()
+        || !app.pending_add.is_empty()
+        || app.input_mode != InputMode::Normal;
+    if !editing && store.revision() != app.playlists_revision {
+        reload_playlists(app, store);
+    }
+}
 
 /// a：把待加入的歌曲暂存起来并弹出歌单选择浮层（打开即持焦点）。
 pub(super) fn open_add_picker(app: &mut App, songs: Vec<Song>) {
@@ -47,21 +98,15 @@ fn add_songs_to_playlist(app: &mut App, deps: &TuiDeps, pl_idx: usize, songs: Ve
     let total = songs.len();
     let pl_id = pl.id.clone();
     let pl_name = pl.name.clone();
-    let mut added = 0usize;
-    for song in songs {
-        match deps.store.add_song(&pl_id, song) {
-            Ok(_) => added += 1,
-            Err(e) => {
-                app.error = Some(format!("加入歌单失败: {e}"));
-                break;
-            }
-        }
+    if let Err(e) = deps.store.add_songs(&pl_id, songs) {
+        app.error = Some(format!("加入歌单失败: {e:#}"));
+        return;
     }
-    app.playlists = deps.store.list().unwrap_or_default();
+    reload_playlists(app, &deps.store);
     app.status_message = if total <= 1 {
         format!("已加入歌单「{pl_name}」")
     } else {
-        format!("已把 {added}/{total} P 加入歌单「{pl_name}」")
+        format!("已把 {total} P 加入歌单「{pl_name}」")
     };
 }
 
@@ -83,22 +128,18 @@ pub(super) fn delete_selected_song(app: &mut App, deps: &TuiDeps) {
     let Some(song) = pl.songs.get(idx) else {
         return;
     };
-    let name = song.name.clone();
+    let song = song.clone();
     let pl_id = pl.id.clone();
-    match deps.store.remove_at(&pl_id, idx) {
-        Ok(_) => {
-            app.playlists = deps.store.list().unwrap_or_default();
-            let len = app
-                .playlists
-                .get(app.playlist_cursor)
-                .map(|p| p.songs.len())
-                .unwrap_or(0);
-            if app.song_cursor >= len {
-                app.song_cursor = len.saturating_sub(1);
-            }
-            app.status_message = format!("已删除 {name}");
+    match deps.store.remove_song(&pl_id, idx, &song) {
+        Ok(after) => {
+            reload_playlists(app, &deps.store);
+            app.song_cursor = idx.min(after.songs.len().saturating_sub(1));
+            app.status_message = format!("已删除 {}", song.name);
         }
-        Err(e) => app.error = Some(format!("删除失败: {e}")),
+        Err(e) => {
+            reload_playlists(app, &deps.store);
+            app.error = Some(format!("删除失败: {e:#}"));
+        }
     }
 }
 
@@ -131,11 +172,7 @@ pub(super) fn delete_current_playlist(app: &mut App, deps: &TuiDeps) {
     let id = pl.id.clone();
     match deps.store.delete(&id) {
         Ok(()) => {
-            app.playlists = deps.store.list().unwrap_or_default();
-            app.playlist_cursor = app
-                .playlist_cursor
-                .min(app.playlists.len().saturating_sub(1));
-            app.song_cursor = 0;
+            reload_playlists(app, &deps.store);
             app.status_message = format!("已删除歌单「{name}」");
         }
         Err(e) => app.error = Some(format!("删除歌单失败: {e}")),
@@ -147,7 +184,7 @@ pub(super) fn create_playlist(app: &mut App, deps: &TuiDeps, name: &str) {
     match deps.store.create(name) {
         Ok(pl) => {
             let new_id = pl.id.clone();
-            app.playlists = deps.store.list().unwrap_or_default();
+            reload_playlists(app, &deps.store);
             if let Some(pos) = app.playlists.iter().position(|p| p.id == new_id) {
                 app.playlist_cursor = pos;
                 app.song_cursor = 0;
@@ -167,10 +204,7 @@ pub(super) fn rename_current_playlist(app: &mut App, deps: &TuiDeps, new_name: &
     let id = pl.id.clone();
     match deps.store.rename(&id, new_name) {
         Ok(_) => {
-            app.playlists = deps.store.list().unwrap_or_default();
-            if let Some(pos) = app.playlists.iter().position(|p| p.id == id) {
-                app.playlist_cursor = pos;
-            }
+            reload_playlists(app, &deps.store);
             app.status_message = format!("已重命名为「{new_name}」");
         }
         Err(e) => app.error = Some(format!("重命名歌单失败: {e}")),
@@ -198,12 +232,78 @@ pub(super) fn move_selected_song(app: &mut App, deps: &TuiDeps, delta: i32) -> R
         app.status_message = "已经到顶/底了".into();
         return Ok(());
     }
-    let to = to as usize;
+    let song = pl.songs[from].clone();
     let pl_id = pl.id.clone();
-    deps.store.reorder(&pl_id, from, to)?;
-    app.playlists = deps.store.list().unwrap_or_default();
+    let moved = deps.store.shift_song(&pl_id, from, &song, delta);
+    reload_playlists(app, &deps.store);
+    let (_, to) = moved?;
     // 光标跟随被移动的那一首
     app.song_cursor = to;
-    app.status_message = format!("已调序：{from} → {to}");
+    app.status_message = format!("「{}」已移到第 {} 首", song.name, to + 1);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::{Platform, Quality};
+
+    fn song(id: &str) -> Song {
+        Song {
+            platform: Platform::Qq,
+            id: id.into(),
+            name: id.into(),
+            artists: vec![],
+            album: None,
+            duration_ms: None,
+            cover_url: None,
+        }
+    }
+
+    /// 开着 TUI 时另一个进程改了歌单：自动刷新，选中的还是原来那首歌。
+    #[test]
+    fn external_edits_refresh_and_selection_follows_the_song() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = PlaylistStore::new(dir.path()).unwrap();
+        store.create("A").unwrap();
+        store
+            .create_with("B", ["1", "2", "3"].map(song).to_vec())
+            .unwrap();
+        let mut app = App::new(Vec::new(), Platform::Qq, Quality::default());
+        reload_playlists(&mut app, &store);
+        app.playlist_cursor = 1;
+        app.song_cursor = 2;
+
+        let other = PlaylistStore::new(dir.path()).unwrap();
+        other.remove_at("B", 0).unwrap();
+        other.delete("A").unwrap();
+
+        // 浮层正按下标指着歌单时先不刷新
+        app.pending_add = vec![song("x")];
+        sync_playlists(&mut app, &store);
+        assert_eq!(app.playlists.len(), 2);
+        app.pending_add.clear();
+        sync_playlists(&mut app, &store);
+        assert_eq!((app.playlist_cursor, app.song_cursor), (0, 1));
+        assert_eq!(app.selected_song().unwrap().id, "3");
+
+        // 选中的歌被删掉：停在附近，不越界
+        other.remove_at("B", 1).unwrap();
+        sync_playlists(&mut app, &store);
+        assert_eq!(app.selected_song().unwrap().id, "2");
+    }
+
+    /// 歌单目录读不出来时保留界面上的内容，并把原因说出来。
+    #[test]
+    fn unreadable_index_keeps_what_is_on_screen() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = PlaylistStore::new(dir.path()).unwrap();
+        store.create("A").unwrap();
+        let mut app = App::new(Vec::new(), Platform::Qq, Quality::default());
+        reload_playlists(&mut app, &store);
+        std::fs::write(dir.path().join("index.json"), "{半截").unwrap();
+        sync_playlists(&mut app, &store);
+        assert_eq!(app.playlists.len(), 1);
+        assert!(app.error.as_deref().unwrap().contains("读取失败"));
+    }
 }

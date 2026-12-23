@@ -107,3 +107,52 @@ async fn normalize_filter_toggles_on_real_mpv() {
     }
     let _ = player.shutdown().await;
 }
+
+/// 从指定位置起播：加载后第一个有效进度就在起点附近。全程暂停，不出声。
+#[tokio::test]
+#[ignore]
+async fn loadfile_at_starts_from_the_given_position() {
+    let mpv_path = std::env::var("MIXLY_MPV").unwrap_or_else(|_| "mpv".into());
+    let socket = format!("{}-start", socket_path());
+    let mut player = match MpvPlayer::spawn(&mpv_path, &socket).await {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("mpv 起不来，跳过：{e}");
+            return;
+        }
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let wav = dir.path().join("silence.wav");
+    std::fs::write(&wav, silent_wav(60)).unwrap();
+    player.set_pause(true).await.unwrap();
+    player
+        .loadfile_at(&wav.to_string_lossy(), 42.5)
+        .await
+        .expect("loadfile");
+    let mut pos = 0.0;
+    for _ in 0..50 {
+        let snap = player.snapshot().await.unwrap();
+        if snap.duration > 0.0 && snap.time_pos > 0.0 {
+            pos = snap.time_pos;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let _ = player.shutdown().await;
+    assert!((pos - 42.5).abs() < 0.5, "起播位置 {pos}");
+}
+
+/// 8 kHz 单声道 16 位静音 WAV。
+fn silent_wav(secs: u32) -> Vec<u8> {
+    let data = secs * 8000 * 2;
+    let mut out = b"RIFF".to_vec();
+    out.extend((36 + data).to_le_bytes());
+    out.extend(b"WAVEfmt ");
+    for v in [16u32, 0x0001_0001, 8000, 16000, 0x0010_0002] {
+        out.extend(v.to_le_bytes());
+    }
+    out.extend(b"data");
+    out.extend(data.to_le_bytes());
+    out.resize(44 + data as usize, 0);
+    out
+}

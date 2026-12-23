@@ -215,9 +215,14 @@ impl PlaylistStore {
     }
 
     pub fn add_song(&self, id_or_name: &str, song: Song) -> Result<Playlist> {
+        self.add_songs(id_or_name, vec![song])
+    }
+
+    /// 一次加入多首（整个 B 站视频的全部分 P），只写一次文件。
+    pub fn add_songs(&self, id_or_name: &str, songs: Vec<Song>) -> Result<Playlist> {
         let _lock = self.lock()?;
         let mut pl = self.find(id_or_name)?;
-        pl.songs.push(song);
+        pl.songs.extend(songs);
         pl.updated_at = now_ts();
         self.save_playlist(&pl)?;
         Ok(pl)
@@ -337,7 +342,7 @@ impl PlaylistStore {
 }
 
 /// 在 `songs` 里找 `expected`：优先原下标，否则取离它最近的同平台同 ID 条目。
-fn locate_song(songs: &[Song], index: usize, expected: &Song) -> Option<usize> {
+pub(crate) fn locate_song(songs: &[Song], index: usize, expected: &Song) -> Option<usize> {
     songs
         .iter()
         .enumerate()

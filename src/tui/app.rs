@@ -14,12 +14,14 @@ use super::events::{
 };
 use super::library::{
     close_add_picker, confirm_add_picker, create_playlist, delete_current_playlist,
-    delete_selected_song, move_selected_song, open_add_picker, rename_current_playlist,
+    delete_selected_song, move_selected_song, open_add_picker, reload_playlists,
+    rename_current_playlist, sync_playlists,
 };
 use super::motion;
 use super::playback::{
-    apply_load_outcome, load_after_eof, load_current, note_progress_and_check_stall,
-    recover_stalled_playback, start_load, LoadOutcome,
+    apply_load_outcome, apply_pending_meta, load_after_eof, load_current,
+    note_progress_and_check_stall, receive_meta, recover_stalled_playback, start_load,
+    tick_prefetch, toggle_play, LoadOptions, LoadOutcome, Prefetcher, SongMeta,
 };
 use super::search::{default_tab, relocate_cursor, SearchReply, SearchSession};
 use super::term::TerminalGuard;
@@ -275,6 +277,8 @@ pub enum BgMsg {
     },
     /// 专辑封面
     Cover(CoverReply),
+    /// 当前曲目的歌词与元数据
+    Meta(SongMeta),
 }
 
 /// 进行中的分 P 列表请求。
@@ -295,6 +299,8 @@ pub struct LyricAnim {
 
 pub struct App {
     pub playlists: Vec<Playlist>,
+    /// 上次读取歌单时的磁盘版本，对不上说明别的进程改过
+    pub playlists_revision: Option<(std::time::SystemTime, u64)>,
     pub playlist_cursor: usize,
     pub song_cursor: usize,
     pub search_results: SearchResults,
@@ -347,8 +353,16 @@ pub struct App {
     /// 后台任务回传通道（搜索 / 分 P / 封面），发送端克隆给各任务
     pub bg_tx: mpsc::UnboundedSender<BgMsg>,
     pub bg_rx: mpsc::UnboundedReceiver<BgMsg>,
-    /// 进行中的切歌加载任务（enrich/resolve/lyrics 并发跑在后台，不阻塞界面）
+    /// 进行中的切歌加载任务（只等播放链接，不阻塞界面）
     pub load_task: Option<tokio::task::JoinHandle<LoadOutcome>>,
+    /// 进行中的歌词 / 元数据请求，和取链接互不等待
+    pub meta_task: Option<tokio::task::JoinHandle<()>>,
+    /// 已到但歌还没放出来的歌词 / 元数据
+    pub pending_meta: Option<SongMeta>,
+    /// 下一首的预取
+    pub prefetch: Prefetcher,
+    /// 队列是从上次退出时恢复的、还没加载：记着该从哪一秒接着放
+    pub resume_at: Option<f64>,
     /// 切歌世代计数：每次发起新加载 +1；任务完成时代号若已过期（用户又切了别的歌）就丢弃结果
     pub load_generation: u64,
     /// s 切换：设置浮层（优先平台 / 代理状态）
@@ -410,6 +424,7 @@ impl App {
         let now = Instant::now();
         Self {
             playlists,
+            playlists_revision: None,
             playlist_cursor: 0,
             song_cursor: 0,
             search_results: SearchResults::default(),
@@ -444,6 +459,10 @@ impl App {
             bg_tx,
             bg_rx,
             load_task: None,
+            meta_task: None,
+            pending_meta: None,
+            prefetch: Prefetcher::default(),
+            resume_at: None,
             load_generation: 0,
             show_settings: false,
             prefer,
@@ -585,11 +604,24 @@ fn note_lyric_change(app: &mut App) {
     }
 }
 
+/// 恢复出来的队列还没交给 mpv：快照里没有它，用上次的进度顶上，显示为暂停。
+fn show_resume_point(app: &mut App) {
+    let (Some(position), Some(song)) = (app.resume_at, app.queue.current()) else {
+        return;
+    };
+    app.snap.time_pos = position;
+    app.snap.duration = song.duration_ms.map_or(0.0, |ms| ms as f64 / 1000.0);
+    app.snap.paused = true;
+    app.snap.eof = false;
+}
+
 pub struct TuiDeps {
     pub api: Arc<ApiClient>,
     pub store: PlaylistStore,
     pub relay: AudioRelay,
     pub player: Arc<Mutex<MpvPlayer>>,
+    /// 下载音频用的 HTTP 客户端（预取下一首）
+    pub http: reqwest::Client,
     pub proxy: ProxyDecision,
     /// 双平台搜索时优先的平台
     pub prefer: Platform,
@@ -617,8 +649,11 @@ pub async fn run_tui_in_session(deps: TuiDeps, session: &mut Session) -> Result<
     let backend = CrosstermBackend::new(std::io::stdout());
     let mut terminal = Terminal::new(backend)?;
 
-    let playlists = deps.store.list().unwrap_or_default();
-    let mut app = App::new(playlists, deps.prefer, deps.quality);
+    let mut app = App::new(Vec::new(), deps.prefer, deps.quality);
+    reload_playlists(&mut app, &deps.store);
+    if let Some(err) = app.error.take() {
+        app.status_message = err;
+    }
     app.proxy_active = deps.proxy.as_url().is_some();
     app.login_netease = deps.api.is_logged_in(Platform::Netease);
     app.login_qq = deps.api.is_logged_in(Platform::Qq);
@@ -693,7 +728,7 @@ async fn run_loop(
             apply_bg(app, msg);
         }
 
-        // 切歌加载在后台跑（enrich/resolve/lyrics 并发请求），完成后写回播放状态。
+        // 切歌加载在后台跑，拿到播放链接后写回播放状态。
         if let Some(task) = app.load_task.take() {
             if task.is_finished() {
                 if let Ok(outcome) = task.await {
@@ -710,6 +745,11 @@ async fn run_loop(
             }
         }
 
+        // 歌词 / 元数据晚于播放链接到达时，歌已经在响了
+        if let Some(song) = apply_pending_meta(app, deps) {
+            playing_song = Some(song);
+        }
+
         if let Ok(request) = control.try_recv() {
             let current = playing_song
                 .as_ref()
@@ -719,7 +759,7 @@ async fn run_loop(
                 request.apply(&player, &mut app.queue, current).await
             };
             if skip {
-                load_current(app, deps).await?;
+                load_current(app, deps);
             }
             last_snapshot = None;
         }
@@ -730,13 +770,18 @@ async fn run_loop(
         let mut stalled = false;
         if should_snapshot(last_snapshot, Instant::now(), SNAPSHOT_INTERVAL) {
             last_snapshot = Some(Instant::now());
+            sync_playlists(app, &deps.store);
             let mut player = deps.player.lock().await;
             if let Err(e) = player.ensure_alive().await {
                 app.error = Some(format!("mpv: {e}"));
             }
             if let Ok(snap) = player.snapshot().await {
                 app.snap = snap;
+                show_resume_point(app);
                 app.lyrics.update_index(app.snap.time_pos);
+                if playing_song.is_some() {
+                    tick_prefetch(app, deps).await;
+                }
                 if app.snap.eof {
                     if !eof_latched {
                         session.clear();
@@ -759,13 +804,9 @@ async fn run_loop(
             }
         }
         if should_load_next {
-            if let Err(e) = load_after_eof(app, deps).await {
-                app.error = Some(e.to_string());
-            }
+            load_after_eof(app, deps);
         } else if stalled {
-            if let Err(e) = recover_stalled_playback(app, deps).await {
-                app.error = Some(format!("卡顿重连失败: {e}"));
-            }
+            recover_stalled_playback(app, deps);
         }
 
         if let Some(client) = &cover_client {
@@ -1134,21 +1175,16 @@ async fn handle_event(app: &mut App, deps: &TuiDeps, input: Input) -> Flow {
             }
         }
         AppEvent::Space => {
-            let player = deps.player.lock().await;
-            let _ = player.toggle_pause().await;
+            toggle_play(app, deps).await;
         }
         AppEvent::Next => {
             if app.queue.next_manual() {
-                if let Err(e) = load_current(app, deps).await {
-                    app.error = Some(e.to_string());
-                }
+                load_current(app, deps);
             }
         }
         AppEvent::Prev => {
             if app.queue.prev_manual() {
-                if let Err(e) = load_current(app, deps).await {
-                    app.error = Some(e.to_string());
-                }
+                load_current(app, deps);
             }
         }
         AppEvent::Search => {
@@ -1261,6 +1297,7 @@ fn apply_bg(app: &mut App, msg: BgMsg) {
         BgMsg::Cover(reply) => {
             app.cover.accept(reply);
         }
+        BgMsg::Meta(meta) => receive_meta(app, meta),
     }
 }
 
@@ -1774,8 +1811,7 @@ async fn handle_mouse_down(app: &mut App, deps: &TuiDeps, x: u16, y: u16) {
 
     if let Some(btn) = app.hits.pause_button {
         if btn.contains(Position::new(x, y)) {
-            let player = deps.player.lock().await;
-            let _ = player.toggle_pause().await;
+            toggle_play(app, deps).await;
             return;
         }
     }
@@ -1983,9 +2019,7 @@ async fn play_selected_part(app: &mut App, deps: &TuiDeps) {
     app.queue = PlayQueue::from_songs(songs);
     close_parts(app);
     app.status_message = format!("从 P{from} 开始连播（还剩 {remain} P）");
-    if let Err(e) = load_current(app, deps).await {
-        app.error = Some(e.to_string());
-    }
+    load_current(app, deps);
 }
 
 /// 播放主列表当前选中（Enter 与双击共用）：歌单整单排队 / 搜索结果单曲（多 P 展开）。
@@ -2010,7 +2044,7 @@ fn play_selected(app: &mut App, deps: &TuiDeps) {
     cancel_parts_request(app);
     app.queue = PlayQueue::from_songs(songs);
     app.queue.jump(index);
-    start_load(app, deps, None, 0, true);
+    start_load(app, deps, LoadOptions::picked());
 }
 
 /// 点击音量格：直接设到目标音量。AO 未初始化（未播过歌）时音量未知，不编数。
@@ -2062,6 +2096,13 @@ async fn drag_seek_to(app: &mut App, deps: &TuiDeps, x: u16) {
 
 /// seek 到绝对位置并把快照/歌词/卡顿看门狗立刻对齐到落点，不等下一轮 200ms 轮询。
 async fn seek_absolute_to(app: &mut App, deps: &TuiDeps, target: f64) {
+    if app.resume_at.is_some() {
+        // 还没加载：只挪起播位置
+        app.resume_at = Some(target);
+        show_resume_point(app);
+        app.status_message = format!("空格从 {} 开始播放", ui::fmt_time(target));
+        return;
+    }
     {
         let player = deps.player.lock().await;
         if let Err(e) = player.seek_absolute(target).await {

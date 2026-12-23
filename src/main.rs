@@ -1421,7 +1421,7 @@ async fn cmd_tui(
     ensure_login_for_tui(&api).await?;
 
     let client = build_http_client().await?;
-    let relay = AudioRelay::start(client).await?;
+    let relay = AudioRelay::start(client.clone()).await?;
     let player = spawn_player(cfg).await?;
     let player = Arc::new(Mutex::new(player));
 
@@ -1431,6 +1431,7 @@ async fn cmd_tui(
             store,
             relay,
             player: player.clone(),
+            http: client,
             proxy,
             prefer,
             quality: mixly::quality_from_config(cfg),
