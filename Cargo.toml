@@ -13,7 +13,7 @@ path = "src/main.rs"
 [dependencies]
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
-crossterm = "0.28"
+crossterm = "0.29"
 directories = "6"
 # 本地 .lrc 的 GBK / UTF-16 解码（lockfile 中已存在）
 encoding_rs = "0.8"
@@ -27,8 +27,12 @@ md5 = "0.8"
 # version locally so API and audio requests honor the same resolved proxy.
 netease-qq-music-api = { version = "=0.1.0", path = "vendor/netease-qq-music-api" }
 qrcode = { version = "0.14", default-features = false }
-ratatui = "0.29"
+ratatui = "0.30.2"
+# sixel 封面：探测终端能力 + 编码。默认特性里的 chafa 依赖外部动态库，必须关掉
+ratatui-image = { version = "12", default-features = false, features = ["crossterm"] }
 reqwest = { version = "0.13", default-features = false, features = ["socks", "stream", "rustls", "json"] }
+# 切歌 / 浮层过渡效果。默认特性里的 dsl（运行时解析效果脚本）用不上
+tachyonfx = { version = "0.25", default-features = false, features = ["std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "process", "io-util", "sync", "fs", "signal"] }
