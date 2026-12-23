@@ -383,6 +383,8 @@ pub struct App {
     pub prefetch: Prefetcher,
     /// 队列是从上次退出时恢复的、还没加载：记着该从哪一秒接着放
     pub resume_at: Option<f64>,
+    /// 恢复出来的那首歌的总时长（上次播放时 mpv 报的）
+    pub resume_duration: f64,
     /// 正在加载的歌要从第几秒开始放
     pub load_start: f64,
     /// 队列与进度的落盘节奏
@@ -497,6 +499,7 @@ impl App {
             pending_meta: None,
             prefetch: Prefetcher::default(),
             resume_at: None,
+            resume_duration: 0.0,
             load_start: 0.0,
             saver: ResumeSaver::default(),
             load_generation: 0,
@@ -680,19 +683,21 @@ fn show_resume_point(app: &mut App) {
         return;
     };
     app.snap.time_pos = position;
-    app.snap.duration = song.duration_ms.map_or(0.0, |ms| ms as f64 / 1000.0);
+    app.snap.duration = song
+        .duration_ms
+        .map_or(app.resume_duration, |ms| ms as f64 / 1000.0);
     app.snap.paused = true;
     app.snap.eof = false;
 }
 
-/// 写进断点续播文件的进度。`snap` 在切歌途中还是上一首的，放完的歌则该从头开始。
-fn position_to_save(app: &App) -> f64 {
+/// 写进断点续播文件的 (进度, 总时长)。`snap` 在切歌途中还是上一首的，放完的歌则该从头开始。
+fn position_to_save(app: &App) -> (f64, f64) {
     if app.load_task.is_some() {
-        app.load_start
+        (app.load_start, 0.0)
     } else if app.snap.eof {
-        0.0
+        (0.0, app.snap.duration)
     } else {
-        app.snap.time_pos
+        (app.snap.time_pos, app.snap.duration)
     }
 }
 
@@ -702,6 +707,7 @@ fn restore_queue(app: &mut App, path: &Path) {
         return;
     };
     app.saver = ResumeSaver::restored(state.clone(), app.now);
+    app.resume_duration = state.duration_secs;
     let (queue, position) = state.into_queue();
     app.queue = queue;
     app.resume_at = Some(position);
@@ -2777,10 +2783,10 @@ mod tests {
         assert!(app.queue.is_empty() && app.resume_at.is_none());
 
         let mut song = song_of(Platform::Qq, "a");
-        song.duration_ms = Some(200_000);
+        song.duration_ms = None;
         let queue = PlayQueue::from_songs(vec![song]);
         ResumeSaver::default()
-            .save(&path, &queue, 83.0, app.now)
+            .save(&path, &queue, (83.0, 200.0), app.now)
             .unwrap();
         restore_queue(&mut app, &path);
         assert!(app.status_message.contains("空格继续播放"));
@@ -2791,10 +2797,10 @@ mod tests {
         app.now += Duration::from_secs(5);
         assert_eq!(frame_interval(&app), motion::FRAME_IDLE);
         assert!(!note_progress_and_check_stall(&mut app));
-        assert_eq!(position_to_save(&app), 83.0);
+        assert_eq!(position_to_save(&app), (83.0, 200.0));
         // 放完的歌下次从头开始
         app.snap.eof = true;
-        assert_eq!(position_to_save(&app), 0.0);
+        assert_eq!(position_to_save(&app).0, 0.0);
     }
 
     /// 输入框粘贴：多行并成一行，长度封顶。

@@ -22,21 +22,22 @@ pub struct ResumeState {
     pub index: usize,
     pub mode: PlayMode,
     pub position_secs: f64,
+    /// 当前曲总时长，恢复后画进度条用；未知为 0
+    #[serde(default)]
+    pub duration_secs: f64,
 }
 
 impl ResumeState {
     /// 队列为空返回 `None`（没有可恢复的东西）。
-    pub fn capture(queue: &PlayQueue, position_secs: f64) -> Option<Self> {
+    pub fn capture(queue: &PlayQueue, position_secs: f64, duration_secs: f64) -> Option<Self> {
         queue.current()?;
+        let known = |secs: f64| if secs.is_finite() { secs.max(0.0) } else { 0.0 };
         Some(Self {
             songs: queue.songs.clone(),
             index: queue.index,
             mode: queue.mode,
-            position_secs: if position_secs.is_finite() {
-                position_secs.max(0.0)
-            } else {
-                0.0
-            },
+            position_secs: known(position_secs),
+            duration_secs: known(duration_secs),
         })
     }
 
@@ -77,11 +78,11 @@ impl ResumeSaver {
         &mut self,
         path: &Path,
         queue: &PlayQueue,
-        position: f64,
+        (position, duration): (f64, f64),
         now: Instant,
     ) -> Result<()> {
         if self.due(queue, position, now) {
-            self.save(path, queue, position, now)?;
+            self.save(path, queue, (position, duration), now)?;
         }
         Ok(())
     }
@@ -104,10 +105,10 @@ impl ResumeSaver {
         &mut self,
         path: &Path,
         queue: &PlayQueue,
-        position: f64,
+        (position, duration): (f64, f64),
         now: Instant,
     ) -> Result<()> {
-        let Some(state) = ResumeState::capture(queue, position) else {
+        let Some(state) = ResumeState::capture(queue, position, duration) else {
             return Ok(());
         };
         // 写失败也等下一个间隔再试，不在每一帧里反复撞磁盘
@@ -148,8 +149,12 @@ mod tests {
         q.jump(1);
         q.set_mode(PlayMode::LoopAll);
         let now = Instant::now();
-        ResumeSaver::default().save(&path, &q, 83.5, now).unwrap();
-        let (restored, position) = load(&path).unwrap().into_queue();
+        ResumeSaver::default()
+            .save(&path, &q, (83.5, 200.0), now)
+            .unwrap();
+        let state = load(&path).unwrap();
+        assert_eq!(state.duration_secs, 200.0);
+        let (restored, position) = state.into_queue();
         assert_eq!(restored.current().unwrap().id, "1");
         assert_eq!((restored.len(), restored.mode), (3, PlayMode::LoopAll));
         assert_eq!(position, 83.5);
@@ -161,11 +166,11 @@ mod tests {
         let path = dir.path().join("queue.json");
         std::fs::write(&path, "{半截").unwrap();
         assert_eq!(load(&path), None);
-        let mut state = ResumeState::capture(&queue(2), 1.0).unwrap();
+        let mut state = ResumeState::capture(&queue(2), 1.0, f64::NAN).unwrap();
         state.index = 2;
         std::fs::write(&path, serde_json::to_vec(&state).unwrap()).unwrap();
         assert_eq!(load(&path), None);
-        assert_eq!(ResumeState::capture(&PlayQueue::default(), 1.0), None);
+        assert_eq!(ResumeState::capture(&PlayQueue::default(), 1.0, 2.0), None);
     }
 
     #[test]
@@ -177,7 +182,7 @@ mod tests {
         assert!(saver.due(&q, 0.0, t0));
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("queue.json");
-        saver.save_if_due(&path, &q, 0.0, t0).unwrap();
+        saver.save_if_due(&path, &q, (0.0, 0.0), t0).unwrap();
         assert!(!saver.due(&q, 5.0, t0 + Duration::from_secs(5)));
         assert!(saver.due(&q, 15.0, t0 + SAVE_INTERVAL));
         assert!(!saver.due(&q, 0.0, t0 + SAVE_INTERVAL), "暂停时不重复写");
