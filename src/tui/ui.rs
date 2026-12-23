@@ -31,6 +31,7 @@ use super::app::{
     menu_actions, App, HitZones, InputMode, MenuAction, OverlayKind, OverlayZone, RowZone,
     SearchTab, ViewMode,
 };
+use super::cover;
 use super::fx;
 use super::logo;
 use super::motion;
@@ -53,6 +54,8 @@ const QUEUE_W: u16 = 46;
 /// 播放页右栏宽度上限。够放下 46 格进度条和绝大多数歌词行；
 /// 再宽只会把信息块推离封面，整组内容散架。
 const PLAY_INFO_W: u16 = 72;
+/// 封面与信息栏之间（含封面左侧 1 格）的留白
+const COVER_GAP: u16 = 6;
 /// 跑马灯每格停留毫秒数；主循环约 200ms 一帧，取 250ms 让滚动略慢于重绘
 const MARQUEE_FRAME_MS: u128 = 250;
 /// 悬停/切歌后先静止展示的拍数（4 × 250ms = 1s），再开始滚动
@@ -1207,9 +1210,9 @@ fn draw_play_body(
     phase: usize,
     hits: &mut HitZones,
 ) -> Option<(String, Rect)> {
-    // 封面最多占一半宽度。优先当前曲目的真实专辑封面（已下载好才有）；
+    // 普通窗口封面最多占一半宽度，宽窗口用富余的宽度放大。优先当前曲目的真实专辑封面（已下载好才有）；
     // 没有封面地址 / 还没下完 / 下载失败 / 配置关闭时用内嵌 Logo，按区域实时渲染。
-    let max_w = area.width / 2;
+    let max_w = cover::max_cols(area.width, PLAY_INFO_W + COVER_GAP);
     let max_h = area.height.saturating_sub(2);
     let cover_url = app.queue.current().and_then(|s| s.cover_url.clone());
     let graphics_ok = !overlay_open(app);
@@ -1220,7 +1223,7 @@ fn draw_play_body(
     let (art_lines, art_w, graphics, sixel) = match cover {
         Some(art) => (art.lines, art.width, art.graphics, art.sixel),
         None => {
-            let art = logo::render(max_w, max_h);
+            let art = logo::render(area.width / 2, max_h);
             let w = logo::art_width(&art);
             let lines = art
                 .into_iter()
@@ -1231,7 +1234,7 @@ fn draw_play_body(
     };
     // 窄屏放不下「封面 + 信息块」就只留文字
     let cover_w = if art_w > 0 && area.width >= art_w + 44 {
-        art_w + 6
+        art_w + COVER_GAP
     } else {
         0
     };

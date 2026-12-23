@@ -46,7 +46,7 @@ pub struct UiConfig {
     #[serde(default)]
     pub reduce_motion: bool,
     /// 播放页专辑封面：auto（默认，按终端能力选）| blocks（半块字符格）|
-    /// kitty（kitty 图形协议）| sixel | off（始终用内置 Logo）
+    /// sextant（六分块字符格，更细）| kitty（kitty 图形协议）| sixel | off（始终用内置 Logo）
     #[serde(default = "default_cover")]
     pub cover: String,
 }

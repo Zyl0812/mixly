@@ -1,8 +1,10 @@
 //! 播放页专辑封面：按 `Song.cover_url` 后台下载、解码、缓存，再渲染进 ratatui。
 //!
-//! 三种出图方式：
-//! - **字符格**（兜底）：每格一个 `▀`，前景色 = 上半像素、背景色 = 下半像素，
+//! 四种出图方式：
+//! - **半块字符格**（兜底）：每格一个 `▀`，前景色 = 上半像素、背景色 = 下半像素，
 //!   任何支持真彩色的终端都能用，走 ratatui 正常的缓冲区 diff；
+//! - **六分块字符格**：每格 2×3 个小块、从中挑两种颜色，细节是半块的 3 倍，
+//!   但要终端画得出 U+1FB00 一带的字符；
 //! - **sixel**（Windows Terminal 1.22+ 等，启动时问过终端才启用）：由 `ratatui-image`
 //!   在后台线程编码，序列整段放进左上角那一格，其余格标记为跳过。它也走缓冲区 diff：
 //!   画面稳定时不重发，换图 / 浮层打开 / 切页时那些格子必然重画，图随之被擦掉；
@@ -21,6 +23,7 @@ use image::imageops::FilterType;
 use image::RgbImage;
 use ratatui::layout::{Rect, Size};
 use ratatui::style::{Color, Style};
+use ratatui::symbols::pixel::SEXTANTS;
 use ratatui::text::{Line, Span};
 use ratatui_image::picker::cap_parser::QueryStdioOptions;
 use ratatui_image::picker::{Picker, ProtocolType};
@@ -39,8 +42,9 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// 解码前允许的原图边长与内存上限，防止畸形/超大图把内存吃光
 const MAX_SOURCE_DIM: u32 = 4096;
 const MAX_DECODE_ALLOC: u64 = 64 * 1024 * 1024;
-/// 缓存里每张图缩到这个边长以内（≤ 320×320×3 ≈ 300 KB）
-const THUMB_DIM: u32 = 320;
+/// 缓存里每张图缩到这个边长以内（≤ 640×640×3 ≈ 1.2 MB）。
+/// 宽窗口里 sixel 封面最宽 64 格 × 10 像素，正好用满
+const THUMB_DIM: u32 = 640;
 /// 最多缓存多少张封面（先进先出，命中会续期）
 const CACHE_CAP: usize = 8;
 /// 记住多少个失败的地址，避免同一首歌反复重试
@@ -50,8 +54,10 @@ const SIXEL_CAP: usize = 4;
 /// 启动时问终端支不支持 sixel 的等待上限。本地终端几毫秒就答复，
 /// 只有完全不应答的终端才会等满
 const QUERY_TIMEOUT_MS: i32 = 500;
-/// 封面最多占多少列（与 Logo 一致：再宽只会挤掉歌词）
+/// 普通窗口里封面最多占多少列（与 Logo 一致：再宽会挤掉歌词）
 const MAX_COLS: u16 = 44;
+/// 窗口够宽、右边的信息栏已经用满宽度时，封面最多放大到多少列
+const MAX_COLS_WIDE: u16 = 64;
 /// 小于这个尺寸就不画封面，交回 Logo / 纯文本
 const MIN_COLS: u16 = 16;
 const MIN_ROWS: u16 = 6;
@@ -67,6 +73,8 @@ pub enum CoverMode {
     Off,
     /// 半块字符格
     Blocks,
+    /// 六分块字符格
+    Sextant,
     /// kitty 图形协议（浮层盖在封面上时临时退回字符格）
     Kitty,
     /// sixel（同样在浮层打开时、以及编码完成前退回字符格）
@@ -76,7 +84,8 @@ pub enum CoverMode {
 /// 按配置值、环境变量和终端应答决定出图方式。
 ///
 /// `auto`（及任何未识别的值）：确认是 kitty / ghostty 就用 kitty 协议；在 tmux / screen
-/// 里一律字符格；否则用 `query` 问终端，明确答复支持 sixel 才启用，其余回落字符格。
+/// 里一律半块字符格；否则用 `query` 问终端，明确答复支持 sixel 才启用，其余回落字符格
+/// （确定画得出六分块的终端用六分块）。
 /// 强制 `sixel` 时终端不答复也照用，字符格尺寸取库的默认值 10×20（和 Windows Terminal
 /// 一致）。只有这两种情况才会调用 `query`。
 pub fn detect(
@@ -87,12 +96,14 @@ pub fn detect(
     match setting.trim().to_ascii_lowercase().as_str() {
         "off" | "none" | "logo" | "false" => CoverState::new(CoverMode::Off),
         "blocks" | "block" | "halfblocks" => CoverState::new(CoverMode::Blocks),
+        "sextant" | "sextants" => CoverState::new(CoverMode::Sextant),
         "kitty" => CoverState::new(CoverMode::Kitty),
         "sixel" => CoverState::sixel(query().unwrap_or_else(Picker::halfblocks)),
         _ if kitty_capable(&env) => CoverState::new(CoverMode::Kitty),
         _ if multiplexed(&env) => CoverState::new(CoverMode::Blocks),
         _ => match query() {
             Some(p) if p.protocol_type() == ProtocolType::Sixel => CoverState::sixel(p),
+            _ if draws_sextants(&env) => CoverState::new(CoverMode::Sextant),
             _ => CoverState::new(CoverMode::Blocks),
         },
     }
@@ -118,6 +129,12 @@ fn multiplexed(env: impl Fn(&str) -> Option<String>) -> bool {
     let has = |key: &str| env(key).is_some_and(|v| !v.is_empty());
     let term = env("TERM").unwrap_or_default().to_ascii_lowercase();
     has("TMUX") || has("STY") || term.starts_with("tmux") || term.starts_with("screen")
+}
+
+/// 自己绘制六分块、不依赖字体的终端。Windows Terminal 从 1.25 起也行，但环境变量里
+/// 看不出版本，而它支持 sixel，本来就走不到这里。
+fn draws_sextants(env: impl Fn(&str) -> Option<String>) -> bool {
+    env("TERM_PROGRAM").is_some_and(|p| p.eq_ignore_ascii_case("wezterm"))
 }
 
 fn kitty_capable(env: impl Fn(&str) -> Option<String>) -> bool {
@@ -167,7 +184,10 @@ pub fn thumb_url(url: &str) -> Option<String> {
     Some(if host.ends_with(".music.126.net") {
         format!("{url}?param={THUMB_DIM}y{THUMB_DIM}")
     } else if host.ends_with(".hdslb.com") {
-        format!("{url}@480w_300h_1c.jpg")
+        format!("{url}@{THUMB_DIM}w_400h_1c.jpg")
+    } else if host == "y.gtimg.cn" {
+        // QQ 音乐只有固定几档尺寸
+        url.replacen("R300x300", "R500x500", 1)
     } else {
         url.to_string()
     })
@@ -235,10 +255,16 @@ pub fn decode(bytes: &[u8]) -> Result<RgbImage, String> {
     Ok(img.to_rgb8())
 }
 
+/// 播放页宽 `area_w`、其中信息栏最多用 `info_w` 列时，封面可以占多少列。
+/// 先保证信息栏拿满宽度，还有富余才放大封面。
+pub fn max_cols(area_w: u16, info_w: u16) -> u16 {
+    let spare = area_w.saturating_sub(info_w).min(MAX_COLS_WIDE);
+    MAX_COLS.min(area_w / 2).max(spare)
+}
+
 /// 图片在终端里占多少格（列, 行）。终端格宽高约 1:2，所以一格 = 宽 1 × 高 2 个
 /// 正方形像素；按比例缩进 `max_w × max_h` 格内。放不下像样的尺寸返回 `None`。
 pub fn fit_cells(img_w: u32, img_h: u32, max_w: u16, max_h: u16) -> Option<(u16, u16)> {
-    let max_w = max_w.min(MAX_COLS);
     if img_w == 0 || img_h == 0 || max_w < MIN_COLS || max_h < MIN_ROWS {
         return None;
     }
@@ -269,6 +295,77 @@ fn block_lines(img: &RgbImage, cols: u16, rows: u16) -> Vec<Line<'static>> {
             )
         })
         .collect()
+}
+
+/// 六分块字符格：每格 2 列 × 3 行共 6 个小块，只能用前景 / 背景两种颜色。
+/// 逐格试遍所有两组分法，选颜色误差最小的那种。
+fn sextant_lines(img: &RgbImage, cols: u16, rows: u16) -> Vec<Line<'static>> {
+    let small = image::imageops::resize(
+        img,
+        cols as u32 * 2,
+        rows as u32 * 3,
+        FilterType::CatmullRom,
+    );
+    (0..rows as u32)
+        .map(|r| {
+            Line::from(
+                (0..cols as u32)
+                    .map(|c| {
+                        let px = std::array::from_fn(|i| {
+                            let i = i as u32;
+                            small.get_pixel(c * 2 + i % 2, r * 3 + i / 2).0
+                        });
+                        let (mask, fg, bg) = split_two_colors(&px);
+                        Span::styled(SEXTANTS[mask].to_string(), Style::default().fg(fg).bg(bg))
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .collect()
+}
+
+/// 把 6 个像素分成两组，各取平均色，使总平方误差最小。返回 (前景组的位掩码, 前景, 背景)。
+fn split_two_colors(px: &[[u8; 3]; 6]) -> (usize, Color, Color) {
+    let sum = |mask: usize| {
+        let mut total = [0u32; 3];
+        for (i, p) in px.iter().enumerate() {
+            if mask >> i & 1 == 1 {
+                for (t, v) in total.iter_mut().zip(p) {
+                    *t += u32::from(*v);
+                }
+            }
+        }
+        total
+    };
+    let all = sum(0b11_1111);
+    let mean = |total: [u32; 3], n: u32| {
+        let c = total.map(|v| ((v + n / 2) / n) as u8);
+        Color::Rgb(c[0], c[1], c[2])
+    };
+    // 误差 = Σ像素² − Σ(组内和² / 组大小)，前一项是常数，所以只要后一项最大。
+    // 掩码与它的补集是同一种分法，固定最后一块在背景组，只需试一半。
+    let score = |total: [u32; 3], n: u32| {
+        total.iter().map(|&v| f64::from(v).powi(2)).sum::<f64>() / f64::from(n)
+    };
+    let (mut best, mut best_score) = (0, score(all, 6));
+    for mask in 1..32usize {
+        let n = mask.count_ones();
+        let fg = sum(mask);
+        let bg = std::array::from_fn(|i| all[i] - fg[i]);
+        let s = score(fg, n) + score(bg, 6 - n);
+        // 纯色格子不因浮点误差去挑一个花哨的字符
+        if s > best_score + 1e-6 {
+            (best, best_score) = (mask, s);
+        }
+    }
+    if best == 0 {
+        let c = mean(all, 6);
+        return (0, c, c);
+    }
+    let n = best.count_ones();
+    let fg = sum(best);
+    let bg = std::array::from_fn(|i| all[i] - fg[i]);
+    (best, mean(fg, n), mean(bg, 6 - n))
 }
 
 /// 后台下载任务的回传。
@@ -516,6 +613,8 @@ impl CoverState {
         }
         let lines = if graphics {
             blank()
+        } else if self.mode == CoverMode::Sextant {
+            sextant_lines(&img, cols, rows)
         } else {
             block_lines(&img, cols, rows)
         };
@@ -752,9 +851,11 @@ mod tests {
         );
 
         let never = || -> Option<Picker> { panic!("不该去问终端") };
-        for setting in ["off", "blocks", "kitty"] {
+        for setting in ["off", "blocks", "sextant", "kitty"] {
             detect(setting, no_env, never);
         }
+        let wezterm = |k: &str| (k == "TERM_PROGRAM").then(|| "WezTerm".to_string());
+        assert_eq!(detect("auto", wezterm, || None).mode, CoverMode::Sextant);
         let env = |key: &'static str, value: &'static str| {
             move |k: &str| (k == key).then(|| value.to_string())
         };
@@ -829,17 +930,22 @@ mod tests {
     fn thumb_url_only_accepts_http_and_sizes_known_hosts() {
         assert_eq!(
             thumb_url("https://p1.music.126.net/abc/1.jpg").as_deref(),
-            Some("https://p1.music.126.net/abc/1.jpg?param=320y320")
+            Some("https://p1.music.126.net/abc/1.jpg?param=640y640")
         );
         assert_eq!(
             thumb_url("http://i0.hdslb.com/bfs/archive/a.jpg").as_deref(),
-            Some("http://i0.hdslb.com/bfs/archive/a.jpg@480w_300h_1c.jpg")
+            Some("http://i0.hdslb.com/bfs/archive/a.jpg@640w_400h_1c.jpg")
         );
         // 已带参数的不再叠加；其它图床原样
         let sized = "https://p1.music.126.net/abc/1.jpg?param=90y90";
         assert_eq!(thumb_url(sized).as_deref(), Some(sized));
         let qq = "https://y.gtimg.cn/music/photo_new/T002R300x300M000abc.jpg";
-        assert_eq!(thumb_url(qq).as_deref(), Some(qq));
+        assert_eq!(
+            thumb_url(qq).as_deref(),
+            Some("https://y.gtimg.cn/music/photo_new/T002R500x500M000abc.jpg")
+        );
+        let other = "https://img.example.com/R300x300.jpg";
+        assert_eq!(thumb_url(other).as_deref(), Some(other));
         // 本地路径、file://、空主机都拒绝
         assert_eq!(thumb_url("C:\\music\\cover.jpg"), None);
         assert_eq!(thumb_url("file:///etc/passwd"), None);
@@ -850,7 +956,7 @@ mod tests {
     fn decode_shrinks_large_images_and_rejects_garbage() {
         let big = solid(1200, 600, [10, 200, 30]);
         let img = decode(&png_bytes(&big)).unwrap();
-        assert_eq!((img.width(), img.height()), (320, 160));
+        assert_eq!((img.width(), img.height()), (640, 320));
         assert_eq!(img.get_pixel(5, 5).0, [10, 200, 30]);
         // 小图不放大
         let small = decode(&png_bytes(&solid(40, 40, [1, 2, 3]))).unwrap();
@@ -871,8 +977,7 @@ mod tests {
     fn fit_cells_keeps_aspect_and_refuses_tiny_areas() {
         // 方图：列 = 2 × 行
         assert_eq!(fit_cells(320, 320, 60, 20), Some((40, 20)));
-        // 列数封顶 44
-        assert_eq!(fit_cells(320, 320, 200, 60), Some((44, 22)));
+        assert_eq!(fit_cells(320, 320, 44, 60), Some((44, 22)));
         // 16:10 的 B 站封面
         assert_eq!(fit_cells(480, 300, 44, 30), Some((44, 14)));
         // 区域太小 → None，调用方回落 Logo / 文本
@@ -881,6 +986,89 @@ mod tests {
         assert_eq!(fit_cells(0, 320, 60, 20), None);
         // 极扁的图在可用区域里凑不出最少行数
         assert_eq!(fit_cells(3200, 100, 44, 20), None);
+    }
+
+    /// 窗口变宽：先让信息栏拿满 72 列，再有富余才放大封面，封顶 64 列。
+    #[test]
+    fn cover_grows_only_with_spare_width() {
+        for (area_w, want) in [
+            (60, 30),
+            (88, 44),
+            (116, 44),
+            (126, 54),
+            (136, 64),
+            (300, 64),
+        ] {
+            assert_eq!(max_cols(area_w, 72), want, "{area_w}");
+        }
+    }
+
+    #[test]
+    fn sextants_pick_the_split_that_matches_the_pixels() {
+        const R: [u8; 3] = [255, 0, 0];
+        const B: [u8; 3] = [0, 0, 255];
+        let (red, blue) = (Color::Rgb(255, 0, 0), Color::Rgb(0, 0, 255));
+        // 纯色：空格 + 背景色
+        assert_eq!(split_two_colors(&[R; 6]), (0, red, red));
+        // 左红右蓝 → ▌
+        let (mask, fg, bg) = split_two_colors(&[R, B, R, B, R, B]);
+        assert_eq!((SEXTANTS[mask], fg, bg), ('▌', red, blue));
+        // 只有右下角不同：它固定在背景组，前景是其余五块
+        let (mask, fg, bg) = split_two_colors(&[R, R, R, R, R, B]);
+        assert_eq!((mask, fg, bg), (0b01_1111, red, blue));
+
+        // 一格宽的图：上三分之一红、其余蓝 → 🬂
+        let mut img = solid(2, 3, B);
+        img.put_pixel(0, 0, image::Rgb(R));
+        img.put_pixel(1, 0, image::Rgb(R));
+        let lines = sextant_lines(&img, 1, 1);
+        assert_eq!(lines[0].spans[0].content, "🬂");
+        assert_eq!(lines[0].spans[0].style.fg, Some(red));
+        assert!(SEXTANTS
+            .iter()
+            .all(|c| unicode_width::UnicodeWidthChar::width(*c) == Some(1)));
+    }
+
+    /// 六分块确实比半块更接近原图：在一张细节多的图上比较还原误差。
+    #[test]
+    fn sextants_reproduce_detail_better_than_half_blocks() {
+        let img = RgbImage::from_fn(96, 96, |x, y| {
+            let on = (x / 6 + y / 7) % 2 == 0 || (x as i32 - y as i32).abs() < 4;
+            image::Rgb(if on { [230, 180, 90] } else { [30, 60, 110] })
+        });
+        let rgb = |c: Option<Color>| match c {
+            Some(Color::Rgb(r, g, b)) => [r, g, b].map(f64::from),
+            other => panic!("{other:?}"),
+        };
+        // 在每格 6×12 的网格上还原字符画，和同尺寸的原图逐点比较
+        let error = |lines: Vec<Line<'static>>| {
+            let (cols, rows) = (lines[0].spans.len() as u32, lines.len() as u32);
+            let want = image::imageops::resize(&img, cols * 6, rows * 12, FilterType::Triangle);
+            let mut total = 0.0;
+            for (x, y, p) in want.enumerate_pixels() {
+                let span = &lines[(y / 12) as usize].spans[(x / 6) as usize];
+                let on = match span.content.as_ref() {
+                    "▀" => y % 12 < 6,
+                    s => {
+                        let mask = SEXTANTS
+                            .iter()
+                            .position(|c| s.starts_with(*c))
+                            .expect("六分块字符");
+                        mask >> ((y % 12 / 4) * 2 + x % 6 / 3) & 1 == 1
+                    }
+                };
+                let got = rgb(if on { span.style.fg } else { span.style.bg });
+                total += got
+                    .iter()
+                    .zip(p.0)
+                    .map(|(a, b)| (a - f64::from(b)).powi(2))
+                    .sum::<f64>();
+            }
+            total
+        };
+        let blocks = error(block_lines(&img, 24, 12));
+        let sextants = error(sextant_lines(&img, 24, 12));
+        assert!(sextants < blocks * 0.8, "{sextants} vs {blocks}");
     }
 
     #[test]
